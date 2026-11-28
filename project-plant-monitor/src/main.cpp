@@ -1,96 +1,180 @@
 #include <Arduino.h>
+#include <algorithm>
+#include <cctype>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
 #include <Adafruit_BMP280.h>
+#include <SparkFun_ATECCX08a_Arduino_Library.h>
+#include <mbedtls/md.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 
+#include "iot_pins.h"
+#include "plant_config.h"
+#include "iot_ca_certs.h"
 #include "iot_common.h"
 #include "iot_display.h"
-#include "iot_pins.h"
 #include "iot_provision.h"
-#include "plant_config.h"
 #include "moisture_sensor.h"
-#include "bh1750_sensor.h"  // Register-level BH1750 driver shares GPIO21/GPIO22 with the BMP280.
+#include "bh1750_sensor.h"
+#include "offline_queue.h"
 
-// HARDWARE-READY, PENDING CALIBRATION AND PHYSICAL VALIDATION.
-// Use SETDRY and SETWET after measuring the installed sensor in the real pot.
+// Team 24 Connected Plant Moisture Monitor (CS 147 Fall 2026)
+//
+// Sensors:
+//   - Capacitive Soil Moisture Sensor v1.2 on GPIO 36 (VP, ADC1_CH0), 15-sample median
+//   - BMP280 temperature on I2C (0x76)
+//   - BH1750FVI ambient light on I2C (0x23 or 0x5C, auto-detected)
+//
+// Local Actuators & Inputs:
+//   - SPI SSD1306 OLED, 3 status LEDs (Red/Yellow/Green), passive buzzer
+//   - Button 1 (GPIO 32): silence dry-soil buzzer alert
+//   - Button 2 (GPIO 33): unlock privileged Serial commands for 60 seconds
+//
+// Security (Lab 6 hardened):
+//   - Verified TLS via net.setCACert(EMQX_ROOT_CA_PEM) on port 8883 (no setInsecure)
+//   - Credentials stored in ESP32 NVS flash, never in source code
+//   - ATECC608A slot-0 ES256 hardware signatures on telemetry (read-only; never locks chip)
+//   - Physical button gate on SETDRY, SETWET, CA GOOD/WRONG, PROVISION, and FORGET
+//
+// Topics:
+//   iot/T24/plant/telemetry      JSON telemetry (exact bytes signed by ATECC608A)
+//   iot/T24/plant/telemetry/sig  {"boot_count":..,"seq":..,"alg":"ES256","sig":"<128 hex>"}
+//   iot/T24/plant/pubkey         <128 hex = X||Y> (retained)
+//   iot/T24/plant/status         {"state":"online"|"offline",...} (retained, Last Will)
+//   iot/T24/plant/alert          JSON status-transition alerts
 
+// Fixed-size credential storage avoids dangling c_str() pointers inside PubSubClient.
 struct Credentials {
-  String wifiSsid;
-  String wifiPass;
-  String mqttHost;
-  String mqttUser;
-  String mqttPass;
+  char wifiSsid[64] = "";
+  char wifiPass[64] = "";
+  char mqttHost[128] = "";
+  char mqttUser[64] = "";
+  char mqttPass[64] = "";
 };
 
+// Core networking, storage, and sensor objects
 Preferences prefs;
 Credentials creds;
 WiFiClientSecure net;
 PubSubClient mqtt(net);
-Adafruit_BMP280 bmp;
-LightReading light;  // Latest valid or invalid BH1750 sample used by OLED, Serial, and MQTT.
-bool bh1750Ok = false;  // Tracks whether either legal BH1750 I2C address acknowledged startup.
-uint8_t bh1750Address = 0;  // Stores 0x23 or 0x5C after automatic address detection.
+Adafruit_BMP280 bmp(&Wire);
+ATECCX08A atecc;
+OfflineQueue offlineQueue;
 
-String clientId;
-String topicTelemetry = String("iot/") + PlantConfig::TEAM_ID + "/plant/telemetry";
-String topicStatus = String("iot/") + PlantConfig::TEAM_ID + "/plant/status";
-String topicAlert = String("iot/") + PlantConfig::TEAM_ID + "/plant/alert";
+// MQTT topics and client identity (built once at boot)
+constexpr char TOPIC_TELEMETRY[] = "iot/T24/plant/telemetry";
+constexpr char TOPIC_SIG[]       = "iot/T24/plant/telemetry/sig";
+constexpr char TOPIC_PUBKEY[]    = "iot/T24/plant/pubkey";
+constexpr char TOPIC_STATUS[]    = "iot/T24/plant/status";
+constexpr char TOPIC_ALERT[]     = "iot/T24/plant/alert";
+char clientId[40] = "";
 
-MoistureReading moisture;
-String soilStatus = "UNCALIBRATED";
-String resetReasonText;
-
-int rawDry = 0;
-int rawWet = 0;
+// Hardware status flags
 bool bmpOk = false;
-bool alertSilenced = false;
-bool previousButton = HIGH;
+bool bh1750Ok = false;
+uint8_t bh1750Address = 0;
+uint8_t bh1750FailCount = 0;
+bool eccSigning = false;        // True only when ATECC608A is staff-provisioned and readable
+uint8_t devicePubKey[64] = {0}; // P-256 uncompressed X||Y public key from slot 0
+bool useWrongCa = false;        // Toggle for live TLS certificate rejection demo
+bool verboseLog = false;        // Optional 5-second sensor trace (off by default to keep Serial clean)
+
+// Current sensor readings and state machine
+MoistureReading moisture;
+LightReading light;
+SoilStatus soilStatus = SoilStatus::UNCALIBRATED;
+int rawDry = PlantConfig::DEFAULT_RAW_DRY;
+int rawWet = PlantConfig::DEFAULT_RAW_WET;
 uint8_t consecutiveDry = 0;
-uint32_t sequenceNumber = 0;
+bool alertSilenced = false;
+
+// Reliability counters and diagnostics
+const char* resetReasonText = "UNKNOWN_RESET";
 uint32_t bootCount = 0;
+uint32_t sequenceNumber = 0;
 uint32_t wifiReconnects = 0;
 uint32_t mqttReconnects = 0;
 uint32_t publishOk = 0;
 uint32_t publishFail = 0;
-uint32_t lastSoilSampleMs = 0;
-uint32_t lastLightSampleMs = 0;  // Nonblocking timestamp for periodic ambient-light reads.
+uint32_t bufferedSent = 0;
+uint32_t sigOk = 0;
+uint32_t sigFail = 0;
+
+// Non-blocking scheduling timestamps
+uint32_t lastSoilMs = 0;
+uint32_t lastLightMs = 0;
 uint32_t lastDisplayMs = 0;
 uint32_t lastTelemetryMs = 0;
+uint32_t lastQueueFlushMs = 0;
 uint32_t lastWifiTryMs = 0;
 uint32_t lastMqttTryMs = 0;
 uint32_t mqttBackoffMs = PlantConfig::MQTT_BACKOFF_START_MS;
+bool wifiStarted = false;
+bool wifiWasUp = false;
 
-String resetReasonName(esp_reset_reason_t reason) {
+// Interrupt-driven button flags (volatile so loop() always reads fresh RAM values)
+volatile bool btn1Pressed = false;
+volatile bool btn2Pressed = false;
+uint32_t lastBtn1Ms = 0;
+uint32_t lastBtn2Ms = 0;
+uint32_t adminUnlockedUntilMs = 0;
+bool adminWasUnlocked = false;
+
+// Keep ISRs minimal and placed in IRAM so they can fire even during flash writes.
+void IRAM_ATTR onButton1Press() {
+  btn1Pressed = true;
+}
+
+void IRAM_ATTR onButton2Press() {
+  btn2Pressed = true;
+}
+
+// ============================================================================
+// Helpers: Reset Reason, Admin Gate, and NVS Persistence
+// ============================================================================
+
+const char* resetReasonName(esp_reset_reason_t reason) {
   switch (reason) {
-    case ESP_RST_POWERON: return "POWERON_RESET";
-    case ESP_RST_EXT: return "EXTERNAL_RESET";
-    case ESP_RST_SW: return "SOFTWARE_RESET";
-    case ESP_RST_PANIC: return "PANIC_RESET";
-    case ESP_RST_INT_WDT: return "INT_WATCHDOG";
-    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
-    case ESP_RST_WDT: return "OTHER_WATCHDOG";
+    case ESP_RST_POWERON:   return "POWERON_RESET";
+    case ESP_RST_EXT:       return "EXTERNAL_RESET";
+    case ESP_RST_SW:        return "SOFTWARE_RESET";
+    case ESP_RST_PANIC:     return "PANIC_RESET";
+    case ESP_RST_INT_WDT:   return "INT_WATCHDOG";
+    case ESP_RST_TASK_WDT:  return "TASK_WATCHDOG";
+    case ESP_RST_WDT:       return "OTHER_WATCHDOG";
     case ESP_RST_DEEPSLEEP: return "DEEPSLEEP_RESET";
-    case ESP_RST_BROWNOUT: return "BROWNOUT_RESET";
-    default: return "UNKNOWN_RESET";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT_RESET";
+    default:                return "UNKNOWN_RESET";
   }
 }
 
+bool isAdminUnlocked() {
+  return adminUnlockedUntilMs != 0 &&
+         static_cast<int32_t>(adminUnlockedUntilMs - millis()) > 0;
+}
+
+uint32_t adminSecondsLeft() {
+  if (!isAdminUnlocked()) return 0;
+  return (adminUnlockedUntilMs - millis() + 999) / 1000;
+}
+
 bool loadCredentials() {
-  prefs.begin("plant-net", true);
-  creds.wifiSsid = prefs.getString("wifi_ssid", "");
-  creds.wifiPass = prefs.getString("wifi_pass", "");
-  creds.mqttHost = prefs.getString("mqtt_host", "");
-  creds.mqttUser = prefs.getString("mqtt_user", "");
-  creds.mqttPass = prefs.getString("mqtt_pass", "");
+  creds = Credentials();
+  prefs.begin(PlantConfig::NVS_NET_NS, true);  // true = read-only NVS access
+  prefs.getString("wifi_ssid", creds.wifiSsid, sizeof creds.wifiSsid);
+  prefs.getString("wifi_pass", creds.wifiPass, sizeof creds.wifiPass);
+  prefs.getString("mqtt_host", creds.mqttHost, sizeof creds.mqttHost);
+  prefs.getString("mqtt_user", creds.mqttUser, sizeof creds.mqttUser);
+  prefs.getString("mqtt_pass", creds.mqttPass, sizeof creds.mqttPass);
   prefs.end();
-  return creds.wifiSsid.length() && creds.mqttHost.length() && creds.mqttUser.length();
+  return creds.wifiSsid[0] != '\0' && creds.mqttHost[0] != '\0' && creds.mqttUser[0] != '\0';
 }
 
 void saveCredentials() {
-  prefs.begin("plant-net", false);
+  prefs.begin(PlantConfig::NVS_NET_NS, false);  // false = read-write NVS access
   prefs.putString("wifi_ssid", creds.wifiSsid);
   prefs.putString("wifi_pass", creds.wifiPass);
   prefs.putString("mqtt_host", creds.mqttHost);
@@ -100,439 +184,846 @@ void saveCredentials() {
 }
 
 void forgetCredentials() {
-  prefs.begin("plant-net", false);
+  prefs.begin(PlantConfig::NVS_NET_NS, false);
   prefs.clear();
   prefs.end();
+  creds = Credentials();
+  Serial.println("Credentials erased from NVS.");
 }
 
 void printCredentialsSummary() {
-  Serial.print("Wi-Fi SSID: "); Serial.println(creds.wifiSsid);
-  Serial.print("Wi-Fi password: "); Serial.println(iotMasked(creds.wifiPass));
-  Serial.print("MQTT host: "); Serial.println(creds.mqttHost);
-  Serial.print("MQTT username: "); Serial.println(creds.mqttUser);
-  Serial.print("MQTT password: "); Serial.println(iotMasked(creds.mqttPass));
+  Serial.printf("  Wi-Fi SSID    : %s\n", creds.wifiSsid);
+  Serial.print("  Wi-Fi password: "); iotPrintMasked(creds.wifiPass);
+  Serial.printf("  MQTT host     : %s\n", creds.mqttHost);
+  Serial.printf("  MQTT username : %s\n", creds.mqttUser);
+  Serial.print("  MQTT password : "); iotPrintMasked(creds.mqttPass);
 }
 
 void runProvisioning() {
-  Serial.println("Provisioning credentials. Values are stored in NVS, not source code.");
-  creds.wifiSsid = iotAsk("Wi-Fi SSID:");
-  creds.wifiPass = iotAsk("Wi-Fi password (may be empty for an open network):");
-  creds.mqttHost = iotCleanHost(iotAsk("EMQX MQTT host, without scheme or port:"));
-  creds.mqttUser = iotAsk("MQTT username:");
-  creds.mqttPass = iotAsk("MQTT password:");
+  Serial.println("\nProvisioning credentials (saved in ESP32 NVS flash, never in code):");
+  String ssid, pass, host, user, mpass;
+  do {
+    ssid = iotAsk("Wi-Fi SSID:");
+  } while (ssid.length() == 0);
+  pass = iotAsk("Wi-Fi password (Enter if open):");
+  do {
+    host = iotCleanHost(iotAsk("EMQX host (hostname only, no mqtts:// or :8883):"));
+  } while (host.length() == 0);
+  do {
+    user = iotAsk("MQTT username:");
+  } while (user.length() == 0);
+  mpass = iotAsk("MQTT password:");
 
-  if (creds.wifiSsid.isEmpty() || creds.mqttHost.isEmpty() || creds.mqttUser.isEmpty()) {
-    Serial.println("ERROR: SSID, MQTT host and MQTT username are required.");
-    return;
-  }
+  strlcpy(creds.wifiSsid, ssid.c_str(), sizeof creds.wifiSsid);
+  strlcpy(creds.wifiPass, pass.c_str(), sizeof creds.wifiPass);
+  strlcpy(creds.mqttHost, host.c_str(), sizeof creds.mqttHost);
+  strlcpy(creds.mqttUser, user.c_str(), sizeof creds.mqttUser);
+  strlcpy(creds.mqttPass, mpass.c_str(), sizeof creds.mqttPass);
 
   saveCredentials();
-  Serial.println("Credentials saved.");
+  Serial.println("Saved to NVS:");
   printCredentialsSummary();
 }
 
 void loadPlantSettings() {
-  prefs.begin("plant-cfg", false);
-  rawDry = prefs.getInt("raw_dry", 0);
-  rawWet = prefs.getInt("raw_wet", 0);
-  bootCount = prefs.getUInt("boot_count", 0) + 1;
+  prefs.begin(PlantConfig::NVS_CFG_NS, false);
+  rawDry = prefs.getInt("raw_dry", PlantConfig::DEFAULT_RAW_DRY);
+  rawWet = prefs.getInt("raw_wet", PlantConfig::DEFAULT_RAW_WET);
+  bootCount = prefs.getUInt("boot_count", 0) + 1;  // Persists across reboots for gap tracking
   prefs.putUInt("boot_count", bootCount);
   prefs.end();
 }
 
 void saveCalibration() {
-  prefs.begin("plant-cfg", false);
+  prefs.begin(PlantConfig::NVS_CFG_NS, false);
   prefs.putInt("raw_dry", rawDry);
   prefs.putInt("raw_wet", rawWet);
   prefs.end();
 }
 
-void updateLightReading() {
-  if (!bh1750Ok) return;  // Keep all existing plant-monitor features running when the optional light sensor is absent.
+// ============================================================================
+// ATECC608A Hardware Signing (Read-Only, Never Locks or Configures Chip)
+// ============================================================================
 
-  LightReading candidate = bh1750Read(bh1750Address);  // Request the newest continuously updated measurement.
-  if (!candidate.valid) {
-    Serial.println("BH1750 read failed; keeping the last valid light value.");
+void initSecureElement() {
+  if (!atecc.begin(IoTPins::ATECC608A_ADDR, Wire, Serial)) {
+    Serial.println("ATECC608A not found at 0x60; continuing without signing.");
     return;
   }
 
-  light = candidate;
-  Serial.print("Light raw=");
-  Serial.print(light.raw);
-  Serial.print(" lux=");
-  Serial.println(light.lux, 1);
+  // Read-only inspection of config zone. Never call lock() or writeConfigSparkFun().
+  if (!atecc.readConfigZone(false)) {
+    Serial.println("ATECC608A config read failed; continuing without signing.");
+    return;
+  }
+
+  char serialHex[SERIAL_NUMBER_SIZE * 2 + 1];
+  iotToHex(atecc.serialNumber, SERIAL_NUMBER_SIZE, serialHex);
+  Serial.printf("ATECC608A OK (serial %s, locked cfg=%s data=%s slot0=%s)\n",
+                serialHex,
+                atecc.configLockStatus ? "yes" : "no",
+                atecc.dataOTPLockStatus ? "yes" : "no",
+                atecc.slot0LockStatus ? "yes" : "no");
+
+  if (!atecc.configLockStatus || !atecc.dataOTPLockStatus) {
+    Serial.println("ATECC608A NOT PROVISIONED - ask a TA (do not lock it yourself).");
+    return;
+  }
+
+  // Derive the P-256 public key from slot 0; the private key never leaves the chip.
+  if (!atecc.generatePublicKey(0, false)) {
+    Serial.println("ATECC608A public-key read failed; continuing without signing.");
+    return;
+  }
+
+  memcpy(devicePubKey, atecc.publicKey64Bytes, sizeof devicePubKey);
+  char pubKeyHex[129];
+  iotToHex(devicePubKey, sizeof devicePubKey, pubKeyHex);
+  Serial.println("Device public key (P-256, X|Y, slot 0):");
+  Serial.println(pubKeyHex);
+  eccSigning = true;
+}
+
+// Hash exact JSON payload bytes with SHA-256 and sign the digest in ATECC608A slot 0.
+bool signPayload(const char* payload, char* sigHex) {
+  uint8_t digest[32] = {0};
+  const mbedtls_md_info_t* sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (sha256 == nullptr) return false;
+  if (mbedtls_md(sha256,
+                 reinterpret_cast<const unsigned char*>(payload),
+                 strlen(payload),
+                 digest) != 0) {
+    return false;
+  }
+
+  if (!atecc.createSignature(digest, 0)) return false;  // Produces 64-byte raw r||s signature
+  iotToHex(atecc.signature, 64, sigHex);
+  return true;
+}
+
+// ============================================================================
+// Wi-Fi & Verified TLS MQTT
+// ============================================================================
+
+const char* mqttStateText(int state) {
+  switch (state) {
+    case MQTT_CONNECTION_TIMEOUT:      return "-4 TIMEOUT";
+    case MQTT_CONNECTION_LOST:         return "-3 CONNECTION_LOST";
+    case MQTT_CONNECT_FAILED:          return "-2 CONNECT_FAILED (check TLS error)";
+    case MQTT_DISCONNECTED:            return "-1 DISCONNECTED";
+    case MQTT_CONNECTED:               return "0 CONNECTED";
+    case MQTT_CONNECT_BAD_PROTOCOL:    return "1 BAD_PROTOCOL";
+    case MQTT_CONNECT_BAD_CLIENT_ID:   return "2 BAD_CLIENT_ID";
+    case MQTT_CONNECT_UNAVAILABLE:     return "3 UNAVAILABLE";
+    case MQTT_CONNECT_BAD_CREDENTIALS: return "4 BAD_CREDENTIALS";
+    case MQTT_CONNECT_UNAUTHORIZED:    return "5 UNAUTHORIZED";
+    default:                           return "UNKNOWN";
+  }
 }
 
 void configureMqtt() {
-  // Lab 5 course pattern: traffic is encrypted, but setInsecure() does not verify broker identity.
-  // Replace this with a CA certificate before claiming production-grade server authentication.
-  net.setInsecure();
-  mqtt.setServer(creds.mqttHost.c_str(), PlantConfig::MQTT_PORT);
-  mqtt.setKeepAlive(PlantConfig::MQTT_KEEPALIVE_S);
-  mqtt.setSocketTimeout(5);
-  mqtt.setBufferSize(768);
-}
+  // Always verify broker certificate chain and hostname against a root CA (never setInsecure).
+  if (useWrongCa) {
+    Serial.println("TLS: WRONG CA selected (ISRG Root X1) - handshake should fail");
+    net.setCACert(WRONG_CA_PEM);
+  } else {
+    Serial.println("TLS: DigiCert Global Root G2 selected for EMQX Serverless");
+    net.setCACert(EMQX_ROOT_CA_PEM);
+  }
 
-void startWiFi() {
-  if (creds.wifiSsid.isEmpty()) return;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(creds.wifiSsid.c_str(), creds.wifiPass.c_str());
-  Serial.print("Wi-Fi: connecting to ");
-  Serial.println(creds.wifiSsid);
+  mqtt.setServer(creds.mqttHost, PlantConfig::MQTT_PORT);
+  mqtt.setKeepAlive(PlantConfig::MQTT_KEEPALIVE_S);
+  mqtt.setSocketTimeout(PlantConfig::MQTT_SOCKET_TIMEOUT_S);
+  mqtt.setBufferSize(PlantConfig::MQTT_BUFFER_SIZE);
 }
 
 void maintainWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  uint32_t now = millis();
-  if (now - lastWifiTryMs < PlantConfig::WIFI_RETRY_MS) return;
-  lastWifiTryMs = now;
-  wifiReconnects++;
-  WiFi.disconnect();
-  startWiFi();
+  const bool up = (WiFi.status() == WL_CONNECTED);
+  if (up && !wifiWasUp) {
+    Serial.print("Wi-Fi connected, IP ");
+    Serial.print(WiFi.localIP());
+    Serial.printf(" (RSSI %d dBm)\n", WiFi.RSSI());
+  } else if (!up && wifiWasUp) {
+    Serial.println("Wi-Fi connection lost; buffering telemetry locally.");
+  }
+  wifiWasUp = up;
+
+  if (up || creds.wifiSsid[0] == '\0') return;
+  if (!wifiStarted || (millis() - lastWifiTryMs >= PlantConfig::WIFI_RETRY_MS)) {
+    if (wifiStarted) wifiReconnects++;
+    wifiStarted = true;
+    lastWifiTryMs = millis();
+    Serial.printf("Wi-Fi: connecting to %s...\n", creds.wifiSsid);
+    WiFi.begin(creds.wifiSsid, creds.wifiPass);
+  }
 }
 
 bool connectMqtt() {
-  Serial.print("MQTT: connecting to ");
-  Serial.println(creds.mqttHost);
-  bool connected = mqtt.connect(clientId.c_str(),
-                                creds.mqttUser.c_str(),
-                                creds.mqttPass.c_str(),
-                                topicStatus.c_str(),
-                                1,
-                                true,
-                                "offline"); // Retained LWT marks an unclean disconnect.
-  if (!connected) return false;
+  // Retained Last Will tells subscribers the device disappeared unexpectedly.
+  char lwtPayload[96];
+  snprintf(lwtPayload, sizeof lwtPayload,
+           "{\"state\":\"offline\",\"device_id\":\"%s\"}",
+           PlantConfig::DEVICE_ID);
 
-  String online = String("{\"state\":\"online\",\"device_id\":\"") +
-                  PlantConfig::DEVICE_ID + "\",\"boot_count\":" + bootCount + "}";
-  return mqtt.publish(topicStatus.c_str(), online.c_str(), true);
+  bool ok = mqtt.connect(clientId,
+                         creds.mqttUser,
+                         creds.mqttPass,
+                         TOPIC_STATUS,
+                         1,        // QoS 1 for reliable Last Will delivery
+                         true,     // Retained so new dashboard sessions see current state
+                         lwtPayload);
+  if (!ok) {
+    char tlsErr[128] = "";
+    int code = net.lastError(tlsErr, sizeof tlsErr);  // Reveals X.509 failures during CA WRONG test
+    if (code != 0) {
+      Serial.printf("TLS error %d: %s\n", code, tlsErr);
+    }
+    return false;
+  }
+
+  // Publish retained online status immediately upon connecting.
+  char onlinePayload[128];
+  snprintf(onlinePayload, sizeof onlinePayload,
+           "{\"state\":\"online\",\"device_id\":\"%s\",\"boot_count\":%lu}",
+           PlantConfig::DEVICE_ID,
+           static_cast<unsigned long>(bootCount));
+  mqtt.publish(TOPIC_STATUS, onlinePayload, true);
+
+  // Publish retained P-256 public key so Node-RED and verify_signature.py can verify readings.
+  if (eccSigning) {
+    char pubKeyHex[129];
+    iotToHex(devicePubKey, sizeof devicePubKey, pubKeyHex);
+    mqtt.publish(TOPIC_PUBKEY, pubKeyHex, true);
+  }
+  return true;
 }
 
 void maintainMqtt() {
   if (WiFi.status() != WL_CONNECTED || mqtt.connected()) return;
-  uint32_t now = millis();
+  const uint32_t now = millis();
   if (now - lastMqttTryMs < mqttBackoffMs) return;
   lastMqttTryMs = now;
 
   if (connectMqtt()) {
-    Serial.println("MQTT: connected");
+    Serial.println("MQTT: connected over verified TLS");
     mqttReconnects++;
     mqttBackoffMs = PlantConfig::MQTT_BACKOFF_START_MS;
   } else {
-    Serial.print("MQTT: connect failed, state ");
-    Serial.println(mqtt.state());
-    mqttBackoffMs = min(mqttBackoffMs * 2U, PlantConfig::MQTT_BACKOFF_MAX_MS);
-    mqttBackoffMs += millis() % 500; // Jitter prevents many devices retrying simultaneously.
+    Serial.printf("MQTT: connect failed (%s)\n", mqttStateText(mqtt.state()));
+    // Exponential backoff capped at 30 s, plus hardware-RNG jitter to prevent retry storms.
+    mqttBackoffMs = std::min<uint32_t>(mqttBackoffMs * 2U, PlantConfig::MQTT_BACKOFF_MAX_MS);
+    mqttBackoffMs += (esp_random() % 500U);
   }
 }
 
-String classifySoil(float percent) {
-  if (isnan(percent)) return "UNCALIBRATED";
-  if (percent < PlantConfig::DRY_THRESHOLD_PCT) return "DRY";
-  if (percent < PlantConfig::GETTING_DRY_THRESHOLD_PCT) return "GETTING_DRY";
-  if (percent >= PlantConfig::WET_THRESHOLD_PCT) return "WET";
-  return "NORMAL";
-}
-
-void setIndicators(const String& status) {
-  digitalWrite(IoTPins::LED_1, status == "DRY" ? HIGH : LOW);
-  digitalWrite(IoTPins::LED_2, status == "GETTING_DRY" || status == "UNCALIBRATED" ? HIGH : LOW);
-  digitalWrite(IoTPins::LED_3, status == "NORMAL" || status == "WET" ? HIGH : LOW);
-}
-
-void publishAlert(const String& eventName) {
+void goOfflineCleanly() {
   if (!mqtt.connected()) return;
-  char payload[240];
+  char offlinePayload[96];
+  snprintf(offlinePayload, sizeof offlinePayload,
+           "{\"state\":\"offline\",\"device_id\":\"%s\"}",
+           PlantConfig::DEVICE_ID);
+  mqtt.publish(TOPIC_STATUS, offlinePayload, true);
+  mqtt.disconnect();
+}
+
+// ============================================================================
+// Sensors, Local Indicators, Alerts, and Telemetry
+// ============================================================================
+
+void setIndicators(SoilStatus status) {
+  digitalWrite(IoTPins::LED_1, status == SoilStatus::DRY ? HIGH : LOW);
+  digitalWrite(IoTPins::LED_2,
+               (status == SoilStatus::GETTING_DRY || status == SoilStatus::UNCALIBRATED) ? HIGH : LOW);
+  digitalWrite(IoTPins::LED_3,
+               (status == SoilStatus::NORMAL || status == SoilStatus::WET) ? HIGH : LOW);
+}
+
+void publishAlert(const char* eventName) {
+  if (!mqtt.connected()) return;
+
+  char pctStr[16] = "null";
+  if (!isnan(moisture.percent)) snprintf(pctStr, sizeof pctStr, "%.1f", moisture.percent);
+
+  char luxStr[16] = "null";
+  if (light.valid) snprintf(luxStr, sizeof luxStr, "%.1f", light.lux);
+
+  char payload[256];
   snprintf(payload, sizeof payload,
-           "{\"team\":\"%s\",\"device_id\":\"%s\",\"event\":\"%s\",\"moisture_raw\":%d,\"moisture_pct\":%.1f,\"light_lux\":%.1f,\"uptime_s\":%lu}",
+           "{\"team\":\"%s\",\"device_id\":\"%s\",\"event\":\"%s\","
+           "\"moisture_raw\":%d,\"moisture_pct\":%s,\"light_lux\":%s,\"uptime_s\":%lu}",
            PlantConfig::TEAM_ID,
            PlantConfig::DEVICE_ID,
-           eventName.c_str(),
+           eventName,
            moisture.raw,
-           isnan(moisture.percent) ? -1.0f : moisture.percent,
-           (unsigned long)(millis() / 1000));
-  mqtt.publish(topicAlert.c_str(), payload, false);
+           pctStr,
+           luxStr,
+           static_cast<unsigned long>(millis() / 1000));
+
+  mqtt.publish(TOPIC_ALERT, payload, false);
 }
 
 void updateSoilState() {
   moisture = readMoisture(rawDry, rawWet);
-  String candidate = classifySoil(moisture.percent);
+  SoilStatus candidate = classifyMoisture(moisture.percent);
 
-  if (candidate == "DRY") {
+  // Require consecutive dry samples before switching to DRY (debounces sensor noise).
+  if (candidate == SoilStatus::DRY) {
     if (consecutiveDry < 255) consecutiveDry++;
-    if (consecutiveDry < PlantConfig::DRY_CONFIRMATION_SAMPLES) candidate = soilStatus;
+    if (consecutiveDry < PlantConfig::DRY_CONFIRMATION_SAMPLES) {
+      candidate = soilStatus;
+    }
   } else {
     consecutiveDry = 0;
   }
 
-  String oldStatus = soilStatus;
+  SoilStatus oldStatus = soilStatus;
   soilStatus = candidate;
   setIndicators(soilStatus);
 
   if (soilStatus != oldStatus) {
-    Serial.print("Soil status: ");
-    Serial.print(oldStatus);
-    Serial.print(" -> ");
-    Serial.println(soilStatus);
-    publishAlert(String("status_") + soilStatus);
+    Serial.printf("Soil status: %s -> %s (raw=%d)\n",
+                  soilStatusName(oldStatus), soilStatusName(soilStatus), moisture.raw);
+    char eventName[32];
+    snprintf(eventName, sizeof eventName, "status_%s", soilStatusName(soilStatus));
+    publishAlert(eventName);
 
-    if (soilStatus == "DRY" && !alertSilenced) {
-      tone(IoTPins::BUZZER, PlantConfig::BUZZER_FREQUENCY_HZ,
-           PlantConfig::BUZZER_DURATION_MS);
+    if (soilStatus == SoilStatus::DRY && !alertSilenced) {
+      tone(IoTPins::BUZZER, PlantConfig::BUZZER_FREQUENCY_HZ, PlantConfig::BUZZER_DURATION_MS);
     }
-    if (soilStatus != "DRY") alertSilenced = false;
+    if (soilStatus != SoilStatus::DRY) {
+      alertSilenced = false;  // Re-arm buzzer after soil recovers from DRY
+    }
   }
 
-  Serial.print("Soil raw=");
-  Serial.print(moisture.raw);
-  Serial.print(" pct=");
-  if (isnan(moisture.percent)) Serial.print("uncalibrated");
-  else Serial.print(moisture.percent, 1);
-  Serial.print(" status=");
-  Serial.println(soilStatus);
+  if (verboseLog) {
+    if (isnan(moisture.percent)) {
+      Serial.printf("Soil raw=%d pct=uncalibrated status=%s\n",
+                    moisture.raw, soilStatusName(soilStatus));
+    } else {
+      Serial.printf("Soil raw=%d pct=%.1f%% status=%s\n",
+                    moisture.raw, moisture.percent, soilStatusName(soilStatus));
+    }
+  }
 }
 
-bool publishTelemetry() {
+void updateLightReading() {
+  if (!bh1750Ok) return;
+
+  LightReading candidate = bh1750Read(bh1750Address);
+  if (!candidate.valid) {
+    bh1750FailCount++;
+    if (bh1750FailCount >= 3) {
+      // Attempt graceful I2C recovery if a transient bus glitch occurred.
+      bh1750FailCount = 0;
+      bh1750Begin(bh1750Address);
+    }
+    return;
+  }
+
+  bh1750FailCount = 0;
+  light = candidate;
+  if (verboseLog) {
+    Serial.printf("Light raw=%u lux=%.1f\n", light.raw, light.lux);
+  }
+}
+
+TelemetryRecord captureTelemetryRecord() {
+  TelemetryRecord rec;
+  rec.seq = ++sequenceNumber;
+  rec.uptimeS = millis() / 1000;
+  rec.moistureRaw = static_cast<int16_t>(moisture.raw);
+  rec.moisturePct = moisture.percent;
+  rec.status = soilStatus;
+  rec.bmpOk = bmpOk;
+  if (bmpOk) {
+    float t = bmp.readTemperature();
+    if (!isnan(t) && t > -40.0f && t < 85.0f) {
+      rec.tempC = t;
+    } else {
+      rec.bmpOk = false;
+    }
+  }
+  rec.lightRaw = light.raw;
+  rec.lightLux = light.lux;
+  rec.lightOk = light.valid;
+  rec.rssi = (WiFi.status() == WL_CONNECTED) ? static_cast<int8_t>(WiFi.RSSI()) : 0;
+  rec.wifiReconnects = wifiReconnects;
+  rec.mqttReconnects = mqttReconnects;
+  return rec;
+}
+
+bool publishTelemetryRecord(const TelemetryRecord& rec, bool buffered) {
   if (!mqtt.connected()) return false;
 
-  char temp[16] = "null";
-  if (bmpOk) snprintf(temp, sizeof temp, "%.2f", bmp.readTemperature());
+  char pctStr[16] = "null";
+  if (!isnan(rec.moisturePct)) snprintf(pctStr, sizeof pctStr, "%.1f", rec.moisturePct);
 
-  char moisturePct[16] = "null";
-  if (!isnan(moisture.percent)) snprintf(moisturePct, sizeof moisturePct, "%.1f", moisture.percent);
+  char tempStr[16] = "null";
+  if (rec.bmpOk && !isnan(rec.tempC)) snprintf(tempStr, sizeof tempStr, "%.2f", rec.tempC);
 
-  char lightLux[16] = "null";  // JSON null distinguishes a missing BH1750 from a real 0 lx reading.
-  if (light.valid) snprintf(lightLux, sizeof lightLux, "%.1f", light.lux);
-  char payload[768];  // Extra room is reserved for the added BH1750 fields.
+  char luxStr[16] = "null";
+  if (rec.lightOk && !isnan(rec.lightLux)) snprintf(luxStr, sizeof luxStr, "%.1f", rec.lightLux);
+
+  char payload[512];
   snprintf(payload, sizeof payload,
-           "{\"team\":\"%s\",\"device_id\":\"%s\",\"boot_count\":%lu,\"seq\":%lu,\"uptime_s\":%lu,\"moisture_raw\":%d,\"moisture_pct\":%s,\"soil_status\":\"%s\",\"temp_c\":%s,\"light_raw\":%u,\"light_lux\":%s,\"light_sensor_ok\":%s,\"rssi\":%d,\"wifi_reconnects\":%lu,\"mqtt_reconnects\":%lu,\"reset_reason\":\"%s\",\"raw_dry\":%d,\"raw_wet\":%d}",
+           "{\"team\":\"%s\",\"device_id\":\"%s\",\"boot_count\":%lu,\"seq\":%lu,\"uptime_s\":%lu,"
+           "\"moisture_raw\":%d,\"moisture_pct\":%s,\"soil_status\":\"%s\","
+           "\"temp_c\":%s,\"light_raw\":%u,\"light_lux\":%s,\"light_sensor_ok\":%s,"
+           "\"rssi\":%d,\"wifi_reconnects\":%lu,\"mqtt_reconnects\":%lu,"
+           "\"reset_reason\":\"%s\",\"raw_dry\":%d,\"raw_wet\":%d,\"buffered\":%s}",
            PlantConfig::TEAM_ID,
            PlantConfig::DEVICE_ID,
-           (unsigned long)bootCount,
-           (unsigned long)++sequenceNumber,
-           (unsigned long)(millis() / 1000),
-           moisture.raw,
-           moisturePct,
-           soilStatus.c_str(),
-           temp,
-           WiFi.RSSI(),
-           (unsigned long)wifiReconnects,
-           (unsigned long)mqttReconnects,
-           resetReasonText.c_str(),
+           static_cast<unsigned long>(bootCount),
+           static_cast<unsigned long>(rec.seq),
+           static_cast<unsigned long>(rec.uptimeS),
+           static_cast<int>(rec.moistureRaw),
+           pctStr,
+           soilStatusName(rec.status),
+           tempStr,
+           static_cast<unsigned>(rec.lightRaw),
+           luxStr,
+           rec.lightOk ? "true" : "false",
+           static_cast<int>(rec.rssi),
+           static_cast<unsigned long>(rec.wifiReconnects),
+           static_cast<unsigned long>(rec.mqttReconnects),
+           resetReasonText,
            rawDry,
-           rawWet);
+           rawWet,
+           buffered ? "true" : "false");
 
-  bool ok = mqtt.publish(topicTelemetry.c_str(), payload, false);
-  Serial.print(ok ? "MQTT: published " : "MQTT: publish failed ");
-  Serial.println(payload);
-  return ok;
+  bool ok = mqtt.publish(TOPIC_TELEMETRY, payload, false);
+  if (!ok) return false;
+
+  // Format matches Lab 6 tools/verify_signature.py --log parser.
+  Serial.printf("PUB %s  %s\n", TOPIC_TELEMETRY, payload);
+
+  if (eccSigning) {
+    char sigHex[129];
+    if (signPayload(payload, sigHex)) {
+      char sigMsg[224];
+      snprintf(sigMsg, sizeof sigMsg,
+               "{\"boot_count\":%lu,\"seq\":%lu,\"alg\":\"ES256\",\"sig\":\"%s\"}",
+               static_cast<unsigned long>(bootCount),
+               static_cast<unsigned long>(rec.seq),
+               sigHex);
+      mqtt.publish(TOPIC_SIG, sigMsg, false);
+      Serial.printf("SIG %s\n", sigHex);
+      sigOk++;
+    } else {
+      Serial.println("SIG FAILED");
+      sigFail++;
+    }
+  }
+  return true;
+}
+
+void recordOrPublishTelemetry() {
+  TelemetryRecord rec = captureTelemetryRecord();
+
+  // Preserve chronological order: if offline OR backlog exists, enqueue first.
+  if (mqtt.connected() && offlineQueue.empty()) {
+    if (publishTelemetryRecord(rec, false)) {
+      publishOk++;
+      return;
+    }
+    publishFail++;
+  }
+
+  offlineQueue.push(rec);
+  Serial.printf("OFFLINE QUEUED seq=%lu (queue=%u/%u)\n",
+                static_cast<unsigned long>(rec.seq),
+                static_cast<unsigned>(offlineQueue.size()),
+                static_cast<unsigned>(PlantConfig::OFFLINE_QUEUE_CAPACITY));
+}
+
+void flushOfflineQueue() {
+  if (!mqtt.connected() || offlineQueue.empty()) return;
+
+  TelemetryRecord rec;
+  if (!offlineQueue.peek(rec)) return;
+  if (publishTelemetryRecord(rec, true)) {
+    offlineQueue.pop();
+    publishOk++;
+    bufferedSent++;
+  } else {
+    publishFail++;
+  }
 }
 
 void updateDisplay() {
-  String line1 = "Plant T24 " + soilStatus;
-  String line2 = "Soil " + String(moisture.raw) +
-                 " Lx " + (light.valid ? String(light.lux, 0) : String("--"));  // Fit both sensors on one 128-pixel OLED line.
-  String line3 = isnan(moisture.percent)
-      ? "Moisture: CALIBRATE"
-      : "Moisture: " + String(moisture.percent, 1) + "%";
-  String line4 = String(WiFi.status() == WL_CONNECTED ? "WiFi " : "NoWiFi ") +
-                 (mqtt.connected() ? "MQTT" : "NoMQTT");
-  iotDisplayLines(line1, line2, line3, line4);
+  char line1[24], line2[24], line3[24], line4[24], line5[24];
+
+  snprintf(line1, sizeof line1, "T24 %s", soilStatusName(soilStatus));
+
+  if (isnan(moisture.percent)) {
+    snprintf(line2, sizeof line2, "Moist: CAL (%d)", moisture.raw);
+  } else {
+    snprintf(line2, sizeof line2, "Moist:%4.1f%% (%d)", moisture.percent, moisture.raw);
+  }
+
+  if (light.valid && bmpOk) {
+    snprintf(line3, sizeof line3, "Lx:%4.0f  T:%4.1fC", light.lux, bmp.readTemperature());
+  } else if (light.valid) {
+    snprintf(line3, sizeof line3, "Lx:%4.0f  T:--", light.lux);
+  } else if (bmpOk) {
+    snprintf(line3, sizeof line3, "Lx:--    T:%4.1fC", bmp.readTemperature());
+  } else {
+    snprintf(line3, sizeof line3, "Lx:--    T:--");
+  }
+
+  snprintf(line4, sizeof line4, "%s %s %s",
+           (WiFi.status() == WL_CONNECTED) ? "WiFi" : "NoWF",
+           mqtt.connected() ? "TLS" : "NoMQ",
+           eccSigning ? "SIG" : "---");
+
+  if (isAdminUnlocked()) {
+    snprintf(line5, sizeof line5, "ADMIN UNLOCK %lus",
+             static_cast<unsigned long>(adminSecondsLeft()));
+  } else if (!offlineQueue.empty()) {
+    snprintf(line5, sizeof line5, "Queued: %u  Seq:%lu",
+             static_cast<unsigned>(offlineQueue.size()),
+             static_cast<unsigned long>(sequenceNumber));
+  } else {
+    snprintf(line5, sizeof line5, "Seq:%lu Boot:%lu",
+             static_cast<unsigned long>(sequenceNumber),
+             static_cast<unsigned long>(bootCount));
+  }
+
+  iotDisplayLines(line1, line2, line3, line4, line5);
+}
+
+// ============================================================================
+// Physical Buttons and Serial Console
+// ============================================================================
+
+void pollButtons() {
+  const uint32_t now = millis();
+
+  if (btn1Pressed) {
+    btn1Pressed = false;
+    if (now - lastBtn1Ms >= PlantConfig::BUTTON_DEBOUNCE_MS) {
+      lastBtn1Ms = now;
+      alertSilenced = true;
+      noTone(IoTPins::BUZZER);
+      Serial.println("Button 1: dry alert acknowledged.");
+    }
+  }
+
+  if (btn2Pressed) {
+    btn2Pressed = false;
+    if (now - lastBtn2Ms >= PlantConfig::BUTTON_DEBOUNCE_MS) {
+      lastBtn2Ms = now;
+      adminUnlockedUntilMs = now + PlantConfig::ADMIN_UNLOCK_MS;
+      adminWasUnlocked = true;
+      tone(IoTPins::BUZZER, 1600, 60);  // Short confirmation chirp
+      Serial.printf("Button 2: admin Serial commands unlocked for %lu s.\n",
+                    static_cast<unsigned long>(PlantConfig::ADMIN_UNLOCK_MS / 1000));
+    }
+  }
+
+  if (adminWasUnlocked && !isAdminUnlocked()) {
+    adminWasUnlocked = false;
+    adminUnlockedUntilMs = 0;
+    Serial.println("Admin Serial commands locked.");
+  }
 }
 
 void printHelp() {
-  Serial.println("Commands:");
-  Serial.println("  HELP                show this list");
-  Serial.println("  STATUS              print sensor, network and reliability status");
-  Serial.println("  RAW                 take and print a soil reading now");
-  Serial.println("  PUB                 publish telemetry now");
-  Serial.println("  SETDRY <raw>        save the measured dry-soil median");
-  Serial.println("  SETWET <raw>        save the measured watered-soil median");
-  Serial.println("  ACK                 silence the current dry alert");
-  Serial.println("  PROVISION           replace Wi-Fi and MQTT credentials");
-  Serial.println("  FORGET              erase credentials and restart");
+  Serial.println("Read-only commands: HELP | STATUS | RAW | PUB | PUBKEY | QUEUE | ACK | VERBOSE | LOCK");
+  Serial.println("Admin commands (press Button 2 first): SETDRY <n> | SETWET <n> | CA GOOD | CA WRONG | PROVISION | FORGET");
 }
 
 void printStatus() {
-  Serial.print("Calibration dry/wet: "); Serial.print(rawDry); Serial.print("/"); Serial.println(rawWet);
-  Serial.print("Raw/percent/status: "); Serial.print(moisture.raw); Serial.print("/");
-  if (isnan(moisture.percent)) Serial.print("null"); else Serial.print(moisture.percent, 1);
-  Serial.print("/"); Serial.println(soilStatus);
-  Serial.print("Wi-Fi: "); Serial.print(WiFi.status() == WL_CONNECTED ? "connected" : "offline");
-  Serial.print("  RSSI: "); Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
-  Serial.print("MQTT: "); Serial.println(mqtt.connected() ? "connected" : "offline");
-  Serial.print("Boot/seq/uptime: "); Serial.print(bootCount); Serial.print("/");
-  Serial.print(sequenceNumber); Serial.print("/"); Serial.println(millis() / 1000);
-  Serial.print("Reconnects WiFi/MQTT: "); Serial.print(wifiReconnects); Serial.print("/"); Serial.println(mqttReconnects);
-  Serial.print("BH1750: "); Serial.print(bh1750Ok ? "detected at 0x" : "not detected");
-  if (bh1750Ok) {
-    Serial.print(bh1750Address, HEX);
-    Serial.print("  lux: ");
-    if (light.valid) Serial.println(light.lux, 1); else Serial.println("no valid sample");
+  char pctBuf[16] = "null";
+  if (!isnan(moisture.percent)) snprintf(pctBuf, sizeof pctBuf, "%.1f%%", moisture.percent);
+
+  char tempBuf[16] = "null";
+  if (bmpOk) snprintf(tempBuf, sizeof tempBuf, "%.2f C", bmp.readTemperature());
+
+  Serial.printf("Team %s  client=%s  boot=%lu  seq=%lu  uptime=%lus  reset=%s\n",
+                PlantConfig::TEAM_ID, clientId,
+                static_cast<unsigned long>(bootCount),
+                static_cast<unsigned long>(sequenceNumber),
+                static_cast<unsigned long>(millis() / 1000),
+                resetReasonText);
+  printCredentialsSummary();
+  Serial.printf("  Soil  : raw=%d pct=%s status=%s (dry=%d wet=%d)\n",
+                moisture.raw, pctBuf, soilStatusName(soilStatus), rawDry, rawWet);
+  Serial.printf("  Light : %s", bh1750Ok ? "BH1750 OK" : "absent");
+  if (bh1750Ok && light.valid) {
+    Serial.printf(" (0x%02X, raw=%u, %.1f lx)\n", bh1750Address, light.raw, light.lux);
   } else {
     Serial.println();
   }
+  Serial.printf("  Temp  : %s\n", tempBuf);
+  Serial.printf("  Net   : WiFi=%s (RSSI %d, reconn %lu)  MQTT=%s (reconn %lu)\n",
+                (WiFi.status() == WL_CONNECTED) ? "up" : "down",
+                (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0,
+                static_cast<unsigned long>(wifiReconnects),
+                mqttStateText(mqtt.state()),
+                static_cast<unsigned long>(mqttReconnects));
+  Serial.printf("  Sec   : TLS=%s  ATECC=%s (sig ok/fail %lu/%lu)  Admin=%s\n",
+                useWrongCa ? "WRONG_CA" : "DigiCert_G2",
+                eccSigning ? "slot0" : "off",
+                static_cast<unsigned long>(sigOk), static_cast<unsigned long>(sigFail),
+                isAdminUnlocked() ? "UNLOCKED" : "locked");
+  Serial.printf("  Queue : %u/%u pending, %lu synced, %lu dropped, pub ok/fail %lu/%lu\n",
+                static_cast<unsigned>(offlineQueue.size()),
+                static_cast<unsigned>(PlantConfig::OFFLINE_QUEUE_CAPACITY),
+                static_cast<unsigned long>(bufferedSent),
+                static_cast<unsigned long>(offlineQueue.droppedCount()),
+                static_cast<unsigned long>(publishOk),
+                static_cast<unsigned long>(publishFail));
 }
 
-bool parseRawCommand(const String& line, const char* prefix, int& value) {
-  String start(prefix);
-  if (!line.startsWith(start)) return false;
-  String number = line.substring(start.length());
-  number.trim();
-  if (number.isEmpty()) return false;
-  value = number.toInt();
-  return value >= 0 && value <= 4095;
+bool requireAdminUnlock() {
+  if (isAdminUnlocked()) return true;
+  Serial.println("LOCKED: press physical Button 2 (GPIO 33) on the board to unlock admin commands.");
+  return false;
 }
 
-void handleCommand(String line) {
-  line.trim();
-  String upper = line;
-  upper.toUpperCase();
-  if (upper.isEmpty()) return;
+bool parseRawArg(const char* line, const char* prefix, int& outVal) {
+  size_t plen = strlen(prefix);
+  if (strncmp(line, prefix, plen) != 0) return false;
+  const char* num = line + plen;
+  while (*num == ' ') num++;
+  if (*num == '\0') return false;
+  char* endPtr = nullptr;
+  long parsed = strtol(num, &endPtr, 10);
+  if (*endPtr != '\0' || parsed < 0 || parsed > 4095) return false;
+  outVal = static_cast<int>(parsed);
+  return true;
+}
 
-  if (upper == "HELP") { printHelp(); return; }
-  if (upper == "STATUS") { printStatus(); return; }
-  if (upper == "RAW") { updateSoilState(); return; }
-  if (upper == "PUB") {
-    if (publishTelemetry()) publishOk++; else publishFail++;
+void handleCommand(char* rawLine) {
+  // Trim leading/trailing whitespace and convert to uppercase in-place.
+  while (*rawLine == ' ' || *rawLine == '\t') rawLine++;
+  size_t len = strlen(rawLine);
+  while (len > 0 && (rawLine[len - 1] == ' ' || rawLine[len - 1] == '\t')) {
+    rawLine[--len] = '\0';
+  }
+  if (len == 0) return;
+
+  char cmd[96];
+  const size_t copyLen = std::min<size_t>(len, sizeof(cmd) - 1);
+  for (size_t i = 0; i < copyLen; i++) {
+    cmd[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(rawLine[i])));
+  }
+  cmd[copyLen] = '\0';
+
+  // Read-only / operator commands (always allowed)
+  if (strcmp(cmd, "HELP") == 0)   { printHelp(); return; }
+  if (strcmp(cmd, "STATUS") == 0) { printStatus(); return; }
+  if (strcmp(cmd, "RAW") == 0) {
+    bool prev = verboseLog;
+    verboseLog = true;
+    updateSoilState();
+    updateLightReading();
+    verboseLog = prev;
     return;
   }
-  if (upper == "ACK") {
+  if (strcmp(cmd, "PUB") == 0) {
+    recordOrPublishTelemetry();
+    return;
+  }
+  if (strcmp(cmd, "PUBKEY") == 0) {
+    if (!eccSigning) {
+      Serial.println("ERR ATECC608A signing not active.");
+      return;
+    }
+    char hex[129];
+    iotToHex(devicePubKey, sizeof devicePubKey, hex);
+    Serial.println("Device public key (P-256, X|Y, slot 0):");
+    Serial.println(hex);
+    return;
+  }
+  if (strcmp(cmd, "QUEUE") == 0) {
+    Serial.printf("Queue: %u/%u pending, %lu synced, %lu dropped\n",
+                  static_cast<unsigned>(offlineQueue.size()),
+                  static_cast<unsigned>(PlantConfig::OFFLINE_QUEUE_CAPACITY),
+                  static_cast<unsigned long>(bufferedSent),
+                  static_cast<unsigned long>(offlineQueue.droppedCount()));
+    return;
+  }
+  if (strcmp(cmd, "ACK") == 0) {
     alertSilenced = true;
     noTone(IoTPins::BUZZER);
-    Serial.println("OK dry alert silenced until soil leaves DRY");
+    Serial.println("OK dry alert silenced until soil recovers.");
+    return;
+  }
+  if (strcmp(cmd, "VERBOSE") == 0) {
+    verboseLog = !verboseLog;
+    Serial.printf("Verbose 5s logging: %s\n", verboseLog ? "ON" : "OFF");
+    return;
+  }
+  if (strcmp(cmd, "LOCK") == 0) {
+    adminUnlockedUntilMs = 0;
+    adminWasUnlocked = false;
+    Serial.println("Admin Serial commands locked.");
     return;
   }
 
+  // Privileged commands (require physical Button 2 press)
   int value = 0;
-  if (parseRawCommand(upper, "SETDRY ", value)) {
+  if (parseRawArg(cmd, "SETDRY ", value)) {
+    if (!requireAdminUnlock()) return;
     rawDry = value;
     saveCalibration();
-    Serial.println("OK dry calibration saved");
+    Serial.printf("OK raw_dry=%d saved to NVS.\n", rawDry);
     updateSoilState();
     return;
   }
-  if (parseRawCommand(upper, "SETWET ", value)) {
+  if (parseRawArg(cmd, "SETWET ", value)) {
+    if (!requireAdminUnlock()) return;
     rawWet = value;
     saveCalibration();
-    Serial.println("OK wet calibration saved");
+    Serial.printf("OK raw_wet=%d saved to NVS.\n", rawWet);
     updateSoilState();
     return;
   }
-
-  if (upper == "PROVISION") {
-    if (mqtt.connected()) mqtt.disconnect();
+  if (strcmp(cmd, "CA WRONG") == 0 || strcmp(cmd, "CA GOOD") == 0) {
+    if (!requireAdminUnlock()) return;
+    useWrongCa = (strcmp(cmd, "CA WRONG") == 0);
+    goOfflineCleanly();
+    net.stop();
+    configureMqtt();
+    mqttBackoffMs = PlantConfig::MQTT_BACKOFF_START_MS;
+    lastMqttTryMs = millis() - mqttBackoffMs;  // Retry immediately for live demo
+    return;
+  }
+  if (strcmp(cmd, "PROVISION") == 0) {
+    if (!requireAdminUnlock()) return;
+    goOfflineCleanly();
+    esp_task_wdt_delete(NULL);  // Pause watchdog while waiting for human Serial input
     runProvisioning();
+    Serial.println("Rebooting...");
+    delay(200);
     ESP.restart();
   }
-  if (upper == "FORGET") {
-    if (mqtt.connected()) mqtt.disconnect();
+  if (strcmp(cmd, "FORGET") == 0) {
+    if (!requireAdminUnlock()) return;
+    goOfflineCleanly();
     forgetCredentials();
+    Serial.println("Rebooting...");
+    delay(200);
     ESP.restart();
   }
-  Serial.println("ERR unknown command. Type HELP");
+
+  Serial.println("ERR unknown command. Type HELP.");
 }
 
 void pollConsole() {
-  static String buffer;
+  static char buf[96];
+  static size_t pos = 0;
   while (Serial.available()) {
-    char c = char(Serial.read());
+    char c = static_cast<char>(Serial.read());
     if (c == '\r') continue;
     if (c == '\n') {
-      handleCommand(buffer);
-      buffer = "";
-    } else if (buffer.length() < 100) {
-      buffer += c;
+      buf[pos] = '\0';
+      pos = 0;
+      handleCommand(buf);
+    } else if (pos < sizeof(buf) - 1) {
+      buf[pos++] = c;
     }
   }
 }
 
-void pollButton() {
-  bool current = digitalRead(IoTPins::BUTTON_1);
-  if (previousButton == HIGH && current == LOW) {
-    alertSilenced = true;
-    noTone(IoTPins::BUZZER);
-    Serial.println("Button 1: dry alert acknowledged");
-  }
-  previousButton = current;
-}
+// ============================================================================
+// Setup & Main Loop
+// ============================================================================
 
 void setup() {
-  iotStartSerial("Team 24 Plant Monitor");
+  iotStartSerial("Team 24 Plant Monitor (Hardened)");
   iotInitI2C();
   iotInitSPI();
   iotInitDisplay();
 
+  // Configure ADC1 (GPIO 36 / VP) for full 0..3.3 V measurement range.
   pinMode(IoTPins::SOIL_MOISTURE_ADC, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(IoTPins::SOIL_MOISTURE_ADC, ADC_11db);
+
+  // Configure local actuators and interrupt-driven push buttons.
   pinMode(IoTPins::LED_1, OUTPUT);
   pinMode(IoTPins::LED_2, OUTPUT);
   pinMode(IoTPins::LED_3, OUTPUT);
   pinMode(IoTPins::BUZZER, OUTPUT);
+  ledcSetup(0, 2000, 10);  // Pre-initialize LEDC channel 0 before tone() uses it
+
   pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
+  pinMode(IoTPins::BUTTON_2, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_1), onButton1Press, FALLING);
+  attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_2), onButton2Press, FALLING);
 
   loadPlantSettings();
   resetReasonText = resetReasonName(esp_reset_reason());
+
+  uint64_t chipMac = ESP.getEfuseMac();
+  snprintf(clientId, sizeof clientId, "plant-%s-%08lX",
+           PlantConfig::TEAM_ID, static_cast<unsigned long>(chipMac & 0xFFFFFFFF));
+
+  Serial.printf("Client ID: %s | Boot #%lu | Reset: %s\n",
+                clientId, static_cast<unsigned long>(bootCount), resetReasonText);
+  iotI2CScan();
+
   bmpOk = bmp.begin(IoTPins::BMP280_ADDR);
-  bh1750Ok = bh1750Begin(bh1750Address);  // Probe 0x23 then 0x5C and send continuous H-resolution command 0x10.
+  Serial.println(bmpOk ? "BMP280 OK at 0x76" : "BMP280 not found (temp will be null)");
 
-  uint64_t chip = ESP.getEfuseMac();
-  char id[40];
-  snprintf(id, sizeof id, "plant-%s-%08lX", PlantConfig::TEAM_ID,
-           (unsigned long)(chip & 0xFFFFFFFF));
-  clientId = id;
-
-  Serial.print("Client ID: "); Serial.println(clientId);
-  Serial.print("Boot count: "); Serial.println(bootCount);
-  Serial.print("Reset reason: "); Serial.println(resetReasonText);
-  Serial.println(bmpOk ? "BMP280 OK" : "BMP280 not found; temperature will be null");
+  bh1750Ok = bh1750Begin(bh1750Address);
   if (bh1750Ok) {
-    Serial.print("BH1750 OK at 0x");
-    Serial.println(bh1750Address, HEX);
+    Serial.printf("BH1750 OK at 0x%02X\n", bh1750Address);
   } else {
-    Serial.println("BH1750 not found at 0x23 or 0x5C; light values will be null");
+    Serial.println("BH1750 not found at 0x23 or 0x5C (lux will be null)");
   }
 
+  initSecureElement();
+
+  // First BH1750 high-resolution conversion takes up to 180 ms.
+  delay(200);
   updateSoilState();
-  delay(200);  // First H-resolution result can require up to 180 ms according to the datasheet.
   updateLightReading();
   updateDisplay();
 
   if (!loadCredentials()) {
-    Serial.println("No credentials stored. Starting provisioning.");
+    iotDisplayLines("Plant Monitor T24", "No NVS creds.", "Provision via", "Serial Monitor");
     runProvisioning();
   } else {
-    Serial.println("Credentials loaded from NVS. Type PROVISION to replace them.");
+    Serial.println("Credentials loaded from NVS:");
+    printCredentialsSummary();
   }
 
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);  // Let ESP32 Wi-Fi stack assist with fast AP recovery
   configureMqtt();
-  startWiFi();
   printHelp();
+
+  // Enable hardware task watchdog after blocking setup/provisioning completes.
+  esp_task_wdt_init(PlantConfig::WATCHDOG_TIMEOUT_S, true);
+  esp_task_wdt_add(NULL);
 }
 
 void loop() {
+  esp_task_wdt_reset();  // Feed the hardware watchdog each iteration
+
+  pollButtons();
   pollConsole();
-  pollButton();
   maintainWiFi();
   maintainMqtt();
-  mqtt.loop(); // PubSubClient needs frequent loop calls for keepalive and socket processing.
+  mqtt.loop();  // Services MQTT keepalive pings and incoming broker packets
 
-  uint32_t now = millis();
-  if (now - lastSoilSampleMs >= PlantConfig::SOIL_SAMPLE_MS) {
-    lastSoilSampleMs = now;
+  if (iotEvery(PlantConfig::SOIL_SAMPLE_MS, lastSoilMs)) {
     updateSoilState();
   }
-  if (now - lastLightSampleMs >= PlantConfig::LIGHT_SAMPLE_MS) {
-    lastLightSampleMs = now;
+  if (iotEvery(PlantConfig::LIGHT_SAMPLE_MS, lastLightMs)) {
     updateLightReading();
   }
-  if (now - lastDisplayMs >= PlantConfig::DISPLAY_UPDATE_MS) {
-    lastDisplayMs = now;
-    updateDisplay();
+  if (iotEvery(PlantConfig::TELEMETRY_PERIOD_MS, lastTelemetryMs)) {
+    recordOrPublishTelemetry();
   }
-  if (now - lastTelemetryMs >= PlantConfig::TELEMETRY_PERIOD_MS) {
-    lastTelemetryMs = now;
-    if (publishTelemetry()) publishOk++; else publishFail++;
+  if (iotEvery(PlantConfig::QUEUE_FLUSH_MS, lastQueueFlushMs)) {
+    flushOfflineQueue();
+  }
+  if (iotEvery(PlantConfig::DISPLAY_UPDATE_MS, lastDisplayMs)) {
+    updateDisplay();
   }
 }

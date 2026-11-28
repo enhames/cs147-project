@@ -5,4 +5,8 @@
 *.elf
 flows_cred.json
 credentials.json
+secrets*.txt
 secrets.h
+*.local
+plant_t24_reliability.csv
+plant_t24_reliability_calibration.csv

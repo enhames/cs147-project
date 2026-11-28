@@ -1,20 +1,23 @@
-# Hardware validation checklist
+# Hardware & Security Validation Checklist (Team 24)
 
-- [ ] Confirm black aligns with GND, red with VCC and yellow with AOUT.
-- [ ] Power sensor from ESP32 3V3, never VIN/5V for this build.
-- [ ] Connect AOUT to GPIO36/VP.
-- [ ] Test all five sensors in air, dry soil and watered/drained soil.
-- [ ] Select the most stable sensor with the clearest dry-to-wet span.
-- [ ] Record at least 30 samples per calibration condition.
-- [ ] Save dry median with `SETDRY` and wet median with `SETWET`.
-- [ ] Confirm percentage rises as soil becomes wetter.
-- [ ] Confirm local sensing continues with Wi-Fi disabled.
-- [ ] Confirm MQTT resumes after Wi-Fi returns.
-- [ ] Confirm retained status changes to offline after an unclean disconnect.
-- [ ] Confirm dashboard receives real sensor data, not an Inject-node test value.
+## Wiring & Sensors
+- [ ] Confirm soil sensor wiring: Black -> GND, Red -> 3V3 (never VIN), Yellow/AOUT -> GPIO 36 (VP).
+- [ ] Confirm BH1750FVI wiring on shared I2C bus: VCC -> 3V3, GND -> GND, SDA -> GPIO 21, SCL -> GPIO 22, ADDR -> GND (`0x23`) or 3V3 (`0x5C`).
+- [ ] Confirm startup I2C scan detects `0x23`/`0x5C` (BH1750), `0x60` (ATECC608A), `0x68` (MPU-6050), and `0x76` (BMP280).
+- [ ] Cover BH1750 and confirm lux drops; shine light and confirm lux rises.
+- [ ] Calibrate soil sensor in the real pot: press Button 2, run `SETDRY <median>` and `SETWET <median>`.
+- [ ] Confirm LEDs (Red = DRY, Yellow = GETTING_DRY, Green = NORMAL/WET), OLED, buzzer, and Button 1 alert silence all work.
 
-- [ ] Connect BH1750 VCC/GND/SDA/SCL to 3V3/GND/GPIO21/GPIO22.
-- [ ] Connect ADDR to GND for 0x23, or verify automatic detection at 0x5C.
-- [ ] Confirm startup prints `BH1750 OK at 0x23` or `0x5C`.
-- [ ] Cover the BH1750 and confirm lux decreases; add light and confirm lux increases.
-- [ ] Confirm dashboard gauge, history chart and CSV log contain real lux values.
+## Security Mitigations (Final Demo)
+- [ ] Verify privileged command lock: type `SETDRY 3000` without pressing Button 2 -> confirm `LOCKED`.
+- [ ] Press Button 2 (GPIO 33) -> confirm 60-second admin unlock on Serial and OLED.
+- [ ] Run `CA WRONG` -> confirm X.509 certificate verification fails against ISRG Root X1.
+- [ ] Run `CA GOOD` -> confirm reconnect over verified TLS with DigiCert Global Root G2.
+- [ ] Confirm Node-RED displays `VALID ES256` and/or verify a saved Serial log with `python tools/verify_signature.py --log <file>`.
+- [ ] Run `bash tools/check_secrets.sh` before pushing to GitHub.
+- [ ] Before returning the kit, press Button 2 and run `FORGET` to wipe NVS credentials.
+
+## Reliability & 72-Hour Run
+- [ ] Disable Wi-Fi briefly -> confirm OLED shows `Queued:` incrementing and readings sync with `"buffered":true` when Wi-Fi returns.
+- [ ] Unplug ESP32 -> confirm Node-RED shows `OFFLINE` via MQTT Last Will within ~25 seconds.
+- [ ] Measure real current draw using the lab USB power meter and run `python tools/analyze_72h.py plant_t24_reliability.csv --period 60 --measured-ma <mA>`.

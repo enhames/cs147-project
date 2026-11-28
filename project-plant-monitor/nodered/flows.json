@@ -4,7 +4,7 @@
     "type": "tab",
     "label": "T24 Plant Monitor",
     "disabled": false,
-    "info": "Hardware-ready plant monitor dashboard. Configure EMQX credentials before deployment."
+    "info": "Team 24 Connected Plant Moisture Monitor Dashboard 2.0 with ES256 signature verification, gap tracking, and 72-hour reliability CSV logging."
   },
   {
     "id": "plant-dashboard",
@@ -52,32 +52,6 @@
     "disabled": "false"
   },
   {
-    "id": "plant-group-current",
-    "type": "ui-group",
-    "name": "Current Plant Status",
-    "page": "plant-page",
-    "width": "6",
-    "height": "1",
-    "order": 1,
-    "showTitle": true,
-    "className": "",
-    "visible": "true",
-    "disabled": "false"
-  },
-  {
-    "id": "plant-group-history",
-    "type": "ui-group",
-    "name": "History and Reliability",
-    "page": "plant-page",
-    "width": "6",
-    "height": "1",
-    "order": 2,
-    "showTitle": true,
-    "className": "",
-    "visible": "true",
-    "disabled": "false"
-  },
-  {
     "id": "plant-theme",
     "type": "ui-theme",
     "name": "Plant Theme",
@@ -92,9 +66,48 @@
       "density": "default",
       "pagePadding": "12px",
       "groupGap": "12px",
-      "groupBorderRadius": "6px",
+      "groupBorderRadius": "8px",
       "widgetGap": "12px"
     }
+  },
+  {
+    "id": "plant-group-live",
+    "type": "ui-group",
+    "name": "Live Plant Environment",
+    "page": "plant-page",
+    "width": "6",
+    "height": "1",
+    "order": 1,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false"
+  },
+  {
+    "id": "plant-group-health",
+    "type": "ui-group",
+    "name": "Reliability & Security",
+    "page": "plant-page",
+    "width": "6",
+    "height": "1",
+    "order": 2,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false"
+  },
+  {
+    "id": "plant-group-history",
+    "type": "ui-group",
+    "name": "72-Hour Trends",
+    "page": "plant-page",
+    "width": "12",
+    "height": "1",
+    "order": 3,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false"
   },
   {
     "id": "plant-broker",
@@ -109,19 +122,7 @@
     "protocolVersion": "4",
     "keepalive": "60",
     "cleansession": true,
-    "autoUnsubscribe": true,
-    "birthTopic": "",
-    "birthQos": "0",
-    "birthPayload": "",
-    "birthMsg": {},
-    "closeTopic": "",
-    "closeQos": "0",
-    "closePayload": "",
-    "closeMsg": {},
-    "willTopic": "",
-    "willQos": "0",
-    "willPayload": "",
-    "willMsg": {}
+    "autoUnsubscribe": true
   },
   {
     "id": "plant-tls",
@@ -141,20 +142,88 @@
     "id": "mqtt-telemetry",
     "type": "mqtt in",
     "z": "plant-tab-t24",
-    "name": "T24 plant telemetry",
+    "name": "T24 telemetry (raw UTF-8)",
     "topic": "iot/T24/plant/telemetry",
     "qos": "0",
-    "datatype": "auto-detect",
+    "datatype": "utf8",
+    "broker": "plant-broker",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 140,
+    "y": 120,
+    "wires": [
+      [
+        "json-telemetry",
+        "sig-verify"
+      ]
+    ]
+  },
+  {
+    "id": "mqtt-sig",
+    "type": "mqtt in",
+    "z": "plant-tab-t24",
+    "name": "T24 telemetry/sig",
+    "topic": "iot/T24/plant/telemetry/sig",
+    "qos": "0",
+    "datatype": "utf8",
     "broker": "plant-broker",
     "nl": false,
     "rap": true,
     "rh": 0,
     "inputs": 0,
     "x": 130,
-    "y": 100,
+    "y": 200,
     "wires": [
       [
-        "json-telemetry"
+        "sig-verify"
+      ]
+    ]
+  },
+  {
+    "id": "mqtt-pubkey",
+    "type": "mqtt in",
+    "z": "plant-tab-t24",
+    "name": "T24 pubkey (retained)",
+    "topic": "iot/T24/plant/pubkey",
+    "qos": "1",
+    "datatype": "utf8",
+    "broker": "plant-broker",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 140,
+    "y": 260,
+    "wires": [
+      [
+        "sig-verify"
+      ]
+    ]
+  },
+  {
+    "id": "sig-verify",
+    "type": "function",
+    "z": "plant-tab-t24",
+    "name": "Verify ATECC608A ES256 signature",
+    "func": "// Verifies exact raw telemetry bytes against the ATECC608A slot-0 P-256 signature.\nconst topic = msg.topic || '';\nconst raw = String(msg.payload || '').trim();\n\nif (topic.endsWith('/pubkey')) {\n  const hex = raw.replace(/[^0-9a-fA-F]/g, '');\n  if (hex.length === 128) {\n    context.set('pubkeyHex', hex);\n    return { payload: 'KEY LOADED (' + hex.slice(0, 12) + '...)' };\n  }\n  return null;\n}\n\nconst pendingMsg = context.get('pendingMsg') || {};\nconst pendingSig = context.get('pendingSig') || {};\nlet keyId = null;\n\nif (topic.endsWith('/telemetry')) {\n  try {\n    const obj = JSON.parse(raw);\n    keyId = `${obj.boot_count}:${obj.seq}`;\n    pendingMsg[keyId] = raw;\n  } catch (e) { return null; }\n} else if (topic.endsWith('/telemetry/sig')) {\n  try {\n    const obj = JSON.parse(raw);\n    keyId = `${obj.boot_count}:${obj.seq}`;\n    pendingSig[keyId] = String(obj.sig || '').trim();\n  } catch (e) { return null; }\n}\n\n// Bound map sizes so memory never grows over 72 hours.\nfor (const map of [pendingMsg, pendingSig]) {\n  const keys = Object.keys(map);\n  if (keys.length > 50) delete map[keys[0]];\n}\ncontext.set('pendingMsg', pendingMsg);\ncontext.set('pendingSig', pendingSig);\n\nif (!keyId || !pendingMsg[keyId] || !pendingSig[keyId]) return null;\n\nconst payloadBytes = pendingMsg[keyId];\nconst sigHex = pendingSig[keyId];\ndelete pendingMsg[keyId];\ndelete pendingSig[keyId];\n\nconst pubHex = context.get('pubkeyHex');\nif (!pubHex) {\n  return { payload: 'WAITING FOR PUBKEY' };\n}\n\ntry {\n  // SPKI DER header for an uncompressed P-256 (secp256r1) public key (04 || X || Y).\n  const spkiPrefix = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d03010703420004', 'hex');\n  const pubDer = Buffer.concat([spkiPrefix, Buffer.from(pubHex, 'hex')]);\n  const pubKey = crypto.createPublicKey({ key: pubDer, format: 'der', type: 'spki' });\n  const sigBuf = Buffer.from(sigHex, 'hex');\n  const ok = crypto.verify(\n    'sha256',\n    Buffer.from(payloadBytes, 'utf8'),\n    { key: pubKey, dsaEncoding: 'ieee-p1363' },\n    sigBuf\n  );\n  const validCount = (context.get('validCount') || 0) + (ok ? 1 : 0);\n  const badCount = (context.get('badCount') || 0) + (ok ? 0 : 1);\n  context.set('validCount', validCount);\n  context.set('badCount', badCount);\n  flow.set('lastSigStatus', ok ? 'VALID' : 'INVALID');\n  return { payload: ok ? `VALID ES256 (${validCount} ok)` : `INVALID SIG! (${badCount} bad)` };\n} catch (err) {\n  return { payload: 'SIG RECEIVED (verify via CLI)' };\n}",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [
+      {
+        "var": "crypto",
+        "module": "crypto"
+      }
+    ],
+    "x": 450,
+    "y": 220,
+    "wires": [
+      [
+        "ui-sig-status"
       ]
     ]
   },
@@ -166,8 +235,8 @@
     "property": "payload",
     "action": "obj",
     "pretty": false,
-    "x": 350,
-    "y": 100,
+    "x": 380,
+    "y": 120,
     "wires": [
       [
         "split-telemetry",
@@ -181,25 +250,28 @@
     "id": "split-telemetry",
     "type": "function",
     "z": "plant-tab-t24",
-    "name": "Dashboard fields",
-    "func": "// Convert telemetry into the individual messages consumed by Dashboard 2 widgets.\nconst p = msg.payload || {};\nreturn [\n {payload:Number(p.moisture_raw), topic:'Raw ADC'},\n {payload:p.moisture_pct == null ? 0 : Number(p.moisture_pct), topic:'Moisture %'},\n {payload:String(p.soil_status || 'UNKNOWN'), topic:'Soil status'},\n {payload:p.temp_c == null ? 0 : Number(p.temp_c), topic:'Temperature'},\n {payload:Number(p.uptime_s || 0), topic:'Uptime'},\n {payload:Number(p.rssi || 0), topic:'RSSI'},\n {payload:Number(p.moisture_raw), topic:'Raw ADC'},\n {payload:p.moisture_pct == null ? null : Number(p.moisture_pct), topic:'Moisture %'},\n {payload:p.light_lux == null ? 0 : Number(p.light_lux), topic:'Illuminance'},\n {payload:p.light_lux == null ? null : Number(p.light_lux), topic:'Illuminance'}\n];",
+    "name": "Map dashboard widgets",
+    "func": "const p = msg.payload || {};\nconst ts = Date.now();\nconst upSec = Number(p.uptime_s || 0);\nconst h = Math.floor(upSec / 3600);\nconst m = Math.floor((upSec % 3600) / 60);\nconst s = upSec % 60;\nconst uptimeFmt = `${h}h ${m}m ${s}s`;\n\nreturn [\n  { payload: p.moisture_pct == null ? 0 : Number(p.moisture_pct), topic: 'Moisture %' },\n  { payload: String(p.soil_status || 'UNKNOWN'), topic: 'Soil status' },\n  { payload: Number(p.moisture_raw || 0), topic: 'Raw ADC' },\n  { payload: p.light_lux == null ? 0 : Number(p.light_lux), topic: 'Ambient light' },\n  { payload: p.temp_c == null ? 0 : Number(p.temp_c), topic: 'Temperature' },\n  { payload: uptimeFmt, topic: 'Uptime' },\n  { payload: `${Number(p.rssi || 0)} dBm`, topic: 'RSSI' },\n  { payload: p.moisture_pct == null ? null : Number(p.moisture_pct), topic: 'Moisture %', timestamp: ts },\n  { payload: p.light_lux == null ? null : Number(p.light_lux), topic: 'Lux', timestamp: ts },\n  { payload: Number(p.moisture_raw || 0), topic: 'Raw ADC', timestamp: ts }\n];",
     "outputs": 10,
     "timeout": 0,
     "noerr": 0,
     "initialize": "",
     "finalize": "",
     "libs": [],
-    "x": 580,
-    "y": 100,
+    "x": 640,
+    "y": 120,
     "wires": [
-      [
-        "ui-raw"
-      ],
       [
         "ui-moisture"
       ],
       [
         "ui-soil-status"
+      ],
+      [
+        "ui-raw"
+      ],
+      [
+        "ui-light"
       ],
       [
         "ui-temp"
@@ -211,16 +283,13 @@
         "ui-rssi"
       ],
       [
-        "chart-raw"
-      ],
-      [
         "chart-moisture"
       ],
       [
-        "ui-light"
+        "chart-light"
       ],
       [
-        "chart-light"
+        "chart-raw"
       ]
     ]
   },
@@ -228,16 +297,16 @@
     "id": "gap-detector",
     "type": "function",
     "z": "plant-tab-t24",
-    "name": "Sequence gap detector",
-    "func": "// A sequence jump during one boot means telemetry messages were not logged.\nconst p=msg.payload||{};\nconst boot=Number(p.boot_count||0);\nconst seq=Number(p.seq||0);\nconst previous=context.get('previous');\nlet gap=null;\nif(previous && previous.boot===boot && seq>previous.seq+1){\n const missing=seq-previous.seq-1;\n gap={payload:`Missing ${missing} message(s): seq ${previous.seq+1}-${seq-1}`,topic:'Sequence gap'};\n}\ncontext.set('previous',{boot,seq,receivedAt:Date.now()});\nreturn [gap,{payload:seq,topic:'Last sequence'}];",
-    "outputs": 2,
+    "name": "Sequence & reliability tracker",
+    "func": "const p = msg.payload || {};\nconst boot = Number(p.boot_count || 0);\nconst seq = Number(p.seq || 0);\nconst buffered = Boolean(p.buffered);\n\nconst prev = context.get('previous');\nconst totalRx = (context.get('totalRx') || 0) + 1;\nconst bufferedRx = (context.get('bufferedRx') || 0) + (buffered ? 1 : 0);\ncontext.set('totalRx', totalRx);\ncontext.set('bufferedRx', bufferedRx);\n\nlet gapMsg = null;\nif (prev) {\n  if (prev.boot === boot && seq > prev.seq + 1) {\n    const missing = seq - prev.seq - 1;\n    gapMsg = {\n      payload: `Gap: missing ${missing} msg(s) (seq ${prev.seq + 1}-${seq - 1})`,\n      topic: 'Sequence gap'\n    };\n  } else if (boot > prev.boot) {\n    gapMsg = {\n      payload: `Reboot detected (boot ${prev.boot} -> ${boot}, ${p.reset_reason || 'UNKNOWN'})`,\n      topic: 'Device reboot'\n    };\n  }\n}\ncontext.set('previous', { boot, seq, receivedAt: Date.now() });\n\nreturn [\n  gapMsg,\n  { payload: `Boot ${boot} / Seq ${seq}` },\n  { payload: `${totalRx} received (${bufferedRx} synced)` }\n];",
+    "outputs": 3,
     "timeout": 0,
     "noerr": 0,
     "initialize": "",
     "finalize": "",
     "libs": [],
-    "x": 590,
-    "y": 300,
+    "x": 650,
+    "y": 320,
     "wires": [
       [
         "ui-gap",
@@ -245,6 +314,9 @@
       ],
       [
         "ui-seq"
+      ],
+      [
+        "ui-rx-count"
       ]
     ]
   },
@@ -252,16 +324,16 @@
     "id": "csv-row",
     "type": "function",
     "z": "plant-tab-t24",
-    "name": "Create reliability CSV row",
-    "func": "// Append reliability evidence in a stable order; null sensor values become empty CSV cells.\nconst p=msg.payload||{};\nconst fields=[new Date().toISOString(),p.team,p.device_id,p.boot_count,p.seq,p.uptime_s,p.moisture_raw,p.moisture_pct,p.soil_status,p.temp_c,p.light_raw,p.light_lux,p.light_sensor_ok,p.rssi,p.wifi_reconnects,p.mqtt_reconnects,p.reset_reason];\nmsg.payload=fields.map(v=>v==null?'':String(v)).join(',')+'\\n';\nreturn msg;",
+    "name": "Format reliability CSV row",
+    "func": "const p = msg.payload || {};\nconst header = 'received_iso,team,device_id,boot_count,seq,uptime_s,moisture_raw,moisture_pct,soil_status,temp_c,light_raw,light_lux,light_sensor_ok,rssi,wifi_reconnects,mqtt_reconnects,reset_reason,buffered\\n';\nconst fields = [\n  new Date().toISOString(),\n  p.team,\n  p.device_id,\n  p.boot_count,\n  p.seq,\n  p.uptime_s,\n  p.moisture_raw,\n  p.moisture_pct,\n  p.soil_status,\n  p.temp_c,\n  p.light_raw,\n  p.light_lux,\n  p.light_sensor_ok,\n  p.rssi,\n  p.wifi_reconnects,\n  p.mqtt_reconnects,\n  p.reset_reason,\n  p.buffered\n];\nconst row = fields.map(v => (v == null ? '' : String(v))).join(',') + '\\n';\nconst wroteHeader = context.get('wroteHeader') || false;\nif (!wroteHeader) {\n  context.set('wroteHeader', true);\n  msg.payload = header + row;\n} else {\n  msg.payload = row;\n}\nreturn msg;",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
     "initialize": "",
     "finalize": "",
     "libs": [],
-    "x": 610,
-    "y": 380,
+    "x": 640,
+    "y": 420,
     "wires": [
       [
         "csv-file"
@@ -279,17 +351,15 @@
     "createDir": true,
     "overwriteFile": "false",
     "encoding": "none",
-    "x": 870,
-    "y": 380,
-    "wires": [
-      []
-    ]
+    "x": 910,
+    "y": 420,
+    "wires": []
   },
   {
     "id": "mqtt-status",
     "type": "mqtt in",
     "z": "plant-tab-t24",
-    "name": "T24 online/offline",
+    "name": "T24 online/offline (LWT)",
     "topic": "iot/T24/plant/status",
     "qos": "1",
     "datatype": "auto-detect",
@@ -298,8 +368,8 @@
     "rap": true,
     "rh": 0,
     "inputs": 0,
-    "x": 130,
-    "y": 460,
+    "x": 140,
+    "y": 480,
     "wires": [
       [
         "status-normalize"
@@ -311,21 +381,22 @@
     "type": "function",
     "z": "plant-tab-t24",
     "name": "Normalize retained status",
-    "func": "let state='unknown';\ntry{const p=typeof msg.payload==='string'?JSON.parse(msg.payload):msg.payload; state=String(p.state||p).toLowerCase();}catch(e){state=String(msg.payload).toLowerCase();}\nconst previous=context.get('state');\ncontext.set('state',state);\nconst display={payload:state.toUpperCase(),topic:'Device status'};\nconst alert=(state==='offline'&&previous!=='offline')?{payload:'ALERT: T24 plant monitor is OFFLINE',topic:'Offline alert'}:null;\nreturn [display,alert];",
+    "func": "let state = 'unknown';\ntry {\n  const p = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;\n  state = String(p.state || p).toLowerCase();\n} catch (e) {\n  state = String(msg.payload).toLowerCase();\n}\nconst prev = context.get('state');\ncontext.set('state', state);\nconst display = { payload: state.toUpperCase() };\nconst alert = (state === 'offline' && prev !== 'offline')\n  ? { payload: 'ALERT: T24 Plant Monitor is OFFLINE (Last Will triggered)' }\n  : null;\nreturn [display, alert];",
     "outputs": 2,
     "timeout": 0,
     "noerr": 0,
     "initialize": "",
     "finalize": "",
     "libs": [],
-    "x": 400,
-    "y": 460,
+    "x": 420,
+    "y": 480,
     "wires": [
       [
         "ui-device-status"
       ],
       [
-        "ui-alert"
+        "ui-alert",
+        "ui-last-alert"
       ]
     ]
   },
@@ -333,7 +404,7 @@
     "id": "mqtt-alert",
     "type": "mqtt in",
     "z": "plant-tab-t24",
-    "name": "Plant alerts",
+    "name": "T24 plant alerts",
     "topic": "iot/T24/plant/alert",
     "qos": "0",
     "datatype": "auto-detect",
@@ -343,7 +414,7 @@
     "rh": 0,
     "inputs": 0,
     "x": 120,
-    "y": 540,
+    "y": 560,
     "wires": [
       [
         "json-alert"
@@ -354,12 +425,12 @@
     "id": "json-alert",
     "type": "json",
     "z": "plant-tab-t24",
-    "name": "Parse alert",
+    "name": "Parse alert JSON",
     "property": "payload",
     "action": "obj",
     "pretty": false,
-    "x": 320,
-    "y": 540,
+    "x": 330,
+    "y": 560,
     "wires": [
       [
         "format-alert"
@@ -371,57 +442,36 @@
     "type": "function",
     "z": "plant-tab-t24",
     "name": "Format plant alert",
-    "func": "// Preserve the soil alert and append the ambient-light context received in the same JSON.\nconst p=msg.payload||{};\nmsg.payload=`${p.event||'plant event'}: ${p.moisture_pct??'uncalibrated'}% soil, ${p.light_lux??'unavailable'} lx`;\nreturn msg;",
+    "func": "const p = msg.payload || {};\nconst pct = p.moisture_pct == null ? 'uncalibrated' : `${p.moisture_pct}%`;\nconst lux = p.light_lux == null ? 'n/a' : `${p.light_lux} lx`;\nconst time = new Date().toLocaleTimeString();\nmsg.payload = `[${time}] ${p.event || 'plant_event'}: soil ${pct}, light ${lux}`;\nreturn msg;",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
     "initialize": "",
     "finalize": "",
     "libs": [],
-    "x": 530,
-    "y": 540,
+    "x": 540,
+    "y": 560,
     "wires": [
       [
-        "ui-alert"
+        "ui-alert",
+        "ui-last-alert"
       ]
     ]
-  },
-  {
-    "id": "ui-raw",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-current",
-    "order": 1,
-    "width": 3,
-    "height": 1,
-    "name": "Raw ADC",
-    "label": "Raw ADC",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 850,
-    "y": 60,
-    "wires": []
   },
   {
     "id": "ui-moisture",
     "type": "ui-gauge",
     "z": "plant-tab-t24",
-    "name": "Moisture gauge",
-    "group": "plant-group-current",
-    "order": 2,
+    "name": "Soil moisture gauge",
+    "group": "plant-group-live",
+    "order": 1,
     "width": 3,
     "height": 3,
     "gtype": "gauge-half",
     "gstyle": "needle",
-    "title": "Soil moisture",
+    "title": "Soil Moisture",
     "units": "%",
     "icon": "water_percent",
-    "prefix": "",
-    "suffix": "",
     "segments": [
       {
         "from": "0",
@@ -442,304 +492,28 @@
     ],
     "min": "0",
     "max": "100",
-    "x": 860,
-    "y": 100,
-    "wires": []
-  },
-  {
-    "id": "ui-soil-status",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-current",
-    "order": 3,
-    "width": 3,
-    "height": 1,
-    "name": "Soil status",
-    "label": "Soil status",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 860,
-    "y": 140,
-    "wires": []
-  },
-  {
-    "id": "ui-temp",
-    "type": "ui-gauge",
-    "z": "plant-tab-t24",
-    "name": "Temperature gauge",
-    "group": "plant-group-current",
-    "order": 4,
-    "width": 3,
-    "height": 3,
-    "gtype": "gauge-half",
-    "gstyle": "needle",
-    "title": "Temperature",
-    "units": "\u00b0C",
-    "icon": "thermometer",
-    "prefix": "",
-    "suffix": "",
-    "segments": [
-      {
-        "from": "0",
-        "color": "#1565c0"
-      },
-      {
-        "from": "18",
-        "color": "#2e7d32"
-      },
-      {
-        "from": "30",
-        "color": "#d32f2f"
-      }
-    ],
-    "min": "0",
-    "max": "50",
-    "x": 870,
-    "y": 180,
-    "wires": []
-  },
-  {
-    "id": "ui-uptime",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-current",
-    "order": 5,
-    "width": 3,
-    "height": 1,
-    "name": "Uptime",
-    "label": "Uptime seconds",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 850,
-    "y": 220,
-    "wires": []
-  },
-  {
-    "id": "ui-rssi",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-current",
-    "order": 6,
-    "width": 3,
-    "height": 1,
-    "name": "RSSI",
-    "label": "Wi-Fi RSSI dBm",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 850,
-    "y": 260,
-    "wires": []
-  },
-  {
-    "id": "chart-raw",
-    "type": "ui-chart",
-    "z": "plant-tab-t24",
-    "group": "plant-group-history",
-    "name": "Raw ADC history",
-    "label": "Raw ADC history",
-    "order": 1,
-    "chartType": "line",
-    "category": "topic",
-    "categoryType": "msg",
-    "xAxisLabel": "Time",
-    "xAxisProperty": "timestamp",
-    "xAxisPropertyType": "msg",
-    "xAxisType": "time",
-    "yAxisLabel": "ADC",
-    "yAxisProperty": "payload",
-    "yAxisPropertyType": "msg",
-    "action": "append",
-    "pointShape": "circle",
-    "pointRadius": 1,
-    "showLegend": true,
-    "removeOlder": "72",
-    "removeOlderUnit": "3600",
-    "width": 6,
-    "height": 4,
-    "x": 860,
-    "y": 300,
-    "wires": [
-      []
-    ]
-  },
-  {
-    "id": "chart-moisture",
-    "type": "ui-chart",
-    "z": "plant-tab-t24",
-    "group": "plant-group-history",
-    "name": "Moisture history",
-    "label": "Moisture history",
-    "order": 2,
-    "chartType": "line",
-    "category": "topic",
-    "categoryType": "msg",
-    "xAxisLabel": "Time",
-    "xAxisProperty": "timestamp",
-    "xAxisPropertyType": "msg",
-    "xAxisType": "time",
-    "yAxisLabel": "Percent",
-    "yAxisProperty": "payload",
-    "yAxisPropertyType": "msg",
-    "action": "append",
-    "pointShape": "circle",
-    "pointRadius": 1,
-    "showLegend": true,
-    "removeOlder": "72",
-    "removeOlderUnit": "3600",
-    "width": 6,
-    "height": 4,
-    "x": 870,
-    "y": 340,
-    "wires": [
-      []
-    ]
-  },
-  {
-    "id": "ui-device-status",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-history",
-    "order": 3,
-    "width": 3,
-    "height": 1,
-    "name": "Device status",
-    "label": "Device status",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 690,
-    "y": 460,
-    "wires": []
-  },
-  {
-    "id": "ui-alert",
-    "type": "ui-notification",
-    "z": "plant-tab-t24",
-    "ui": "plant-dashboard",
-    "position": "top center",
-    "colorDefault": true,
-    "color": "#d32f2f",
-    "displayTime": "8",
-    "showCountdown": true,
-    "outputs": 0,
-    "allowDismiss": true,
-    "dismissText": "Dismiss",
-    "raw": false,
-    "className": "",
-    "name": "Plant/offline alert",
-    "x": 720,
-    "y": 520,
-    "wires": []
-  },
-  {
-    "id": "ui-gap",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-history",
-    "order": 4,
-    "width": 6,
-    "height": 1,
-    "name": "Latest gap",
-    "label": "Latest sequence gap",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 14,
-    "color": "#b71c1c",
-    "x": 870,
-    "y": 420,
-    "wires": []
-  },
-  {
-    "id": "ui-seq",
-    "type": "ui-text",
-    "z": "plant-tab-t24",
-    "group": "plant-group-history",
-    "order": 5,
-    "width": 3,
-    "height": 1,
-    "name": "Last sequence",
-    "label": "Last sequence",
-    "format": "{{msg.payload}}",
-    "layout": "row-spread",
-    "style": false,
-    "font": "",
-    "fontSize": 16,
-    "color": "#111111",
-    "x": 860,
-    "y": 460,
-    "wires": []
-  },
-  {
-    "id": "debug-telemetry",
-    "type": "debug",
-    "z": "plant-tab-t24",
-    "name": "Telemetry debug",
-    "active": true,
-    "tosidebar": true,
-    "console": false,
-    "tostatus": false,
-    "complete": "payload",
-    "targetType": "msg",
-    "statusVal": "",
-    "statusType": "auto",
-    "x": 610,
-    "y": 180,
-    "wires": []
-  },
-  {
-    "id": "debug-gap",
-    "type": "debug",
-    "z": "plant-tab-t24",
-    "name": "Gap debug",
-    "active": true,
-    "tosidebar": true,
-    "console": false,
-    "tostatus": false,
-    "complete": "payload",
-    "targetType": "msg",
-    "statusVal": "",
-    "statusType": "auto",
-    "x": 850,
-    "y": 500,
+    "x": 930,
+    "y": 40,
     "wires": []
   },
   {
     "id": "ui-light",
     "type": "ui-gauge",
     "z": "plant-tab-t24",
-    "name": "Illuminance gauge",
-    "group": "plant-group-current",
-    "order": 7,
+    "name": "Ambient light gauge",
+    "group": "plant-group-live",
+    "order": 2,
     "width": 3,
     "height": 3,
     "gtype": "gauge-half",
     "gstyle": "needle",
-    "title": "Ambient light",
+    "title": "Ambient Light",
     "units": "lx",
     "icon": "white_balance_sunny",
-    "prefix": "",
-    "suffix": "",
     "segments": [
       {
         "from": "0",
-        "color": "#263238"
+        "color": "#37474f"
       },
       {
         "from": "100",
@@ -756,8 +530,262 @@
     ],
     "min": "0",
     "max": "20000",
-    "x": 880,
+    "x": 930,
+    "y": 80,
+    "wires": []
+  },
+  {
+    "id": "ui-temp",
+    "type": "ui-gauge",
+    "z": "plant-tab-t24",
+    "name": "Temperature gauge",
+    "group": "plant-group-live",
+    "order": 3,
+    "width": 3,
+    "height": 3,
+    "gtype": "gauge-half",
+    "gstyle": "needle",
+    "title": "Temperature",
+    "units": "\u00b0C",
+    "icon": "thermometer",
+    "segments": [
+      {
+        "from": "0",
+        "color": "#1565c0"
+      },
+      {
+        "from": "18",
+        "color": "#2e7d32"
+      },
+      {
+        "from": "30",
+        "color": "#d32f2f"
+      }
+    ],
+    "min": "0",
+    "max": "50",
+    "x": 930,
+    "y": 120,
+    "wires": []
+  },
+  {
+    "id": "ui-soil-status",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-live",
+    "order": 4,
+    "width": 3,
+    "height": 1,
+    "name": "Soil status",
+    "label": "Soil Status",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 16,
+    "color": "#111111",
+    "x": 910,
+    "y": 160,
+    "wires": []
+  },
+  {
+    "id": "ui-raw",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-live",
+    "order": 5,
+    "width": 3,
+    "height": 1,
+    "name": "Raw ADC",
+    "label": "Soil Raw ADC",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 16,
+    "color": "#111111",
+    "x": 910,
+    "y": 200,
+    "wires": []
+  },
+  {
+    "id": "ui-last-alert",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-live",
+    "order": 6,
+    "width": 6,
+    "height": 1,
+    "name": "Latest alert",
+    "label": "Latest Alert",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 14,
+    "color": "#b71c1c",
+    "x": 810,
+    "y": 560,
+    "wires": []
+  },
+  {
+    "id": "ui-device-status",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 1,
+    "width": 3,
+    "height": 1,
+    "name": "Device status",
+    "label": "Device Link",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 16,
+    "color": "#111111",
+    "x": 760,
+    "y": 480,
+    "wires": []
+  },
+  {
+    "id": "ui-sig-status",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 2,
+    "width": 3,
+    "height": 1,
+    "name": "Signature status",
+    "label": "ATECC608A Sig",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 14,
+    "color": "#1b5e20",
+    "x": 750,
+    "y": 220,
+    "wires": []
+  },
+  {
+    "id": "ui-seq",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 3,
+    "width": 3,
+    "height": 1,
+    "name": "Boot & sequence",
+    "label": "Boot / Seq",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 15,
+    "color": "#111111",
+    "x": 910,
+    "y": 320,
+    "wires": []
+  },
+  {
+    "id": "ui-rx-count",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 4,
+    "width": 3,
+    "height": 1,
+    "name": "Received count",
+    "label": "Messages",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 15,
+    "color": "#111111",
+    "x": 920,
+    "y": 360,
+    "wires": []
+  },
+  {
+    "id": "ui-uptime",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 5,
+    "width": 3,
+    "height": 1,
+    "name": "Uptime",
+    "label": "Device Uptime",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 15,
+    "color": "#111111",
+    "x": 910,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "ui-rssi",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 6,
+    "width": 3,
+    "height": 1,
+    "name": "Wi-Fi RSSI",
+    "label": "Wi-Fi RSSI",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 15,
+    "color": "#111111",
+    "x": 910,
     "y": 280,
+    "wires": []
+  },
+  {
+    "id": "ui-gap",
+    "type": "ui-text",
+    "z": "plant-tab-t24",
+    "group": "plant-group-health",
+    "order": 7,
+    "width": 6,
+    "height": 1,
+    "name": "Latest gap or reboot",
+    "label": "Reliability Events",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "fontSize": 14,
+    "color": "#b71c1c",
+    "x": 930,
+    "y": 460,
+    "wires": []
+  },
+  {
+    "id": "chart-moisture",
+    "type": "ui-chart",
+    "z": "plant-tab-t24",
+    "group": "plant-group-history",
+    "name": "Moisture history",
+    "label": "Soil Moisture (%) - 72h",
+    "order": 1,
+    "chartType": "line",
+    "category": "topic",
+    "categoryType": "msg",
+    "xAxisLabel": "Time",
+    "xAxisProperty": "timestamp",
+    "xAxisPropertyType": "msg",
+    "xAxisType": "time",
+    "yAxisLabel": "%",
+    "yAxisProperty": "payload",
+    "yAxisPropertyType": "msg",
+    "action": "append",
+    "pointShape": "circle",
+    "pointRadius": 1,
+    "showLegend": true,
+    "removeOlder": "72",
+    "removeOlderUnit": "3600",
+    "width": 4,
+    "height": 4,
+    "x": 1140,
+    "y": 80,
     "wires": []
   },
   {
@@ -765,9 +793,9 @@
     "type": "ui-chart",
     "z": "plant-tab-t24",
     "group": "plant-group-history",
-    "name": "Illuminance history",
-    "label": "Ambient light history",
-    "order": 3,
+    "name": "Light history",
+    "label": "Ambient Light (lx) - 72h",
+    "order": 2,
     "chartType": "line",
     "category": "topic",
     "categoryType": "msg",
@@ -784,12 +812,87 @@
     "showLegend": true,
     "removeOlder": "72",
     "removeOlderUnit": "3600",
-    "width": 6,
+    "width": 4,
     "height": 4,
-    "x": 890,
-    "y": 380,
-    "wires": [
-      []
-    ]
+    "x": 1140,
+    "y": 140,
+    "wires": []
+  },
+  {
+    "id": "chart-raw",
+    "type": "ui-chart",
+    "z": "plant-tab-t24",
+    "group": "plant-group-history",
+    "name": "Raw ADC history",
+    "label": "Raw Soil ADC - 72h",
+    "order": 3,
+    "chartType": "line",
+    "category": "topic",
+    "categoryType": "msg",
+    "xAxisLabel": "Time",
+    "xAxisProperty": "timestamp",
+    "xAxisPropertyType": "msg",
+    "xAxisType": "time",
+    "yAxisLabel": "ADC",
+    "yAxisProperty": "payload",
+    "yAxisPropertyType": "msg",
+    "action": "append",
+    "pointShape": "circle",
+    "pointRadius": 1,
+    "showLegend": true,
+    "removeOlder": "72",
+    "removeOlderUnit": "3600",
+    "width": 4,
+    "height": 4,
+    "x": 1140,
+    "y": 200,
+    "wires": []
+  },
+  {
+    "id": "ui-alert",
+    "type": "ui-notification",
+    "z": "plant-tab-t24",
+    "ui": "plant-dashboard",
+    "position": "top center",
+    "colorDefault": true,
+    "color": "#d32f2f",
+    "displayTime": "8",
+    "showCountdown": true,
+    "outputs": 0,
+    "allowDismiss": true,
+    "dismissText": "Dismiss",
+    "raw": false,
+    "name": "Toast alert",
+    "x": 800,
+    "y": 520,
+    "wires": []
+  },
+  {
+    "id": "debug-telemetry",
+    "type": "debug",
+    "z": "plant-tab-t24",
+    "name": "Telemetry debug",
+    "active": false,
+    "tosidebar": true,
+    "console": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 620,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "debug-gap",
+    "type": "debug",
+    "z": "plant-tab-t24",
+    "name": "Gap debug",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 910,
+    "y": 500,
+    "wires": []
   }
 ]

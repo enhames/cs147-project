@@ -1,122 +1,86 @@
-# Team 24 Connected Plant Moisture Monitor
+# Team 24 - Connected Plant Moisture Monitor (CS 147, Fall 2026)
 
-**Status: HARDWARE-READY, PENDING CALIBRATION AND PHYSICAL VALIDATION**
+An unattended ESP32-based indoor plant monitoring system that senses soil moisture, ambient light, and temperature, alerts locally via OLED/LEDs/buzzer, buffers readings offline, and streams hardware-signed telemetry over verified TLS MQTT to a Node-RED Dashboard 2.0 interface.
 
-This project monitors one potted plant with a Capacitive Soil Moisture Sensor v1.2, displays the local status, and publishes live/reliability telemetry through MQTT to a Node-RED dashboard. Automatic watering is intentionally excluded from the required scope.
+## Team 24
 
-## Hardware
+* Emily Hames (`ehames@uci.edu`)
+* Timothy Nguyen (`timotn14@uci.edu`)
+* Rebecca Tio (`tior@uci.edu`)
 
-- ESP32 DevKit V1 (`esp32dev`)
-- Capacitive Soil Moisture Sensor v1.2, analog output
-- Course-kit BMP280, BH1750FVI ambient-light sensor, SPI OLED, LEDs, buzzer and Button 1
-- Stable USB wall power for unattended operation
+## Architecture
 
-## Soil sensor wiring
+`Capacitive Soil Sensor (GPIO 36) + BMP280 (I2C 0x76) + BH1750FVI (I2C 0x23/0x5C) + ATECC608A (I2C 0x60)`
+`-> ESP32 DevKit V1 (15-sample median, dry debounce, 120-entry offline ring buffer, ES256 signing, SPI OLED, LEDs, buzzer, Buttons 1 & 2)`
+`-> Wi-Fi + MQTT over verified TLS (port 8883, DigiCert Global Root G2)`
+`-> EMQX Serverless`
+`-> Node-RED Dashboard 2.0 (live gauges, 72h charts, ES256 verifier, gap detector, CSV logger)`
 
-Disconnect USB power while wiring. Verify the PCB silkscreen before applying power.
+## Hardware & Wiring
 
-| Sensor lead | ESP32 |
-|---|---|
-| Yellow / AOUT | GPIO36 / VP |
-| Red / VCC | 3V3 |
-| Black / GND | GND |
+Disconnect USB power before changing any wire. Power all 3.3 V peripherals from `3V3`, never `VIN`.
 
-Only the long sensing blade enters soil. Keep the connector and electronics above the soil.
+| Component | Pin / Bus | ESP32 DevKit V1 Pin | Notes |
+|---|---|---|---|
+| Capacitive Soil Sensor v1.2 | AOUT / VCC / GND | GPIO 36 (`VP`) / `3V3` / `GND` | ADC1 channel (works with Wi-Fi active) |
+| BH1750FVI Light Sensor | SDA / SCL / VCC / GND | GPIO 21 / GPIO 22 / `3V3` / `GND` | `ADDR` to `GND` (`0x23`) or `3V3` (`0x5C`, auto-probed) |
+| BMP280 Temp/Pressure | SDA / SCL / VCC / GND | GPIO 21 / GPIO 22 / `3V3` / `GND` | `CSB -> 3V3`, `SDO -> GND` (`0x76`) |
+| ATECC608A Crypto Element | SDA / SCL / 3V3 / GND | GPIO 21 / GPIO 22 / `3V3` / `GND` | `0x60`; read-only use, never lock |
+| SPI OLED (SSD1306 128x64) | D0 / D1 / CS / DC / RES | GPIO 18 / 23 / 5 / 16 / 17 | `VCC -> 3V3`, `GND -> GND` |
+| Red / Yellow / Green LEDs | Anode via 220 ohm | GPIO 2 / 4 / 15 | DRY / GETTING_DRY / NORMAL-WET |
+| Passive Piezo Buzzer | Signal / GND | GPIO 27 / `GND` | Driven via `tone()` |
+| Button 1 / Button 2 | Signal / GND | GPIO 32 / GPIO 33 | `INPUT_PULLUP`: B1 = silence alert, B2 = 60s admin unlock |
 
-## Build
+## Build, Flash & Provision
 
-1. Open this folder in VS Code with PlatformIO.
-2. Build once to install dependencies.
-3. Upload to the ESP32.
-4. Open Serial Monitor at 115200 baud.
-5. Enter Wi-Fi and MQTT credentials when prompted. Credentials are stored in ESP32 NVS, not source control.
+1. Unzip this archive and open the `team24-plant-monitor` folder in VS Code with **PlatformIO** (`PlatformIO -> Open Project`).
+2. Build and upload to the `esp32dev` target (`platform = espressif32@6.9.0`).
+3. Open Serial Monitor at **115200 baud** (`monitor_eol = LF`).
+4. On first boot, enter your Wi-Fi SSID/password and EMQX Serverless hostname (`ufb82712.ala.us-east-1.emqxsl.com`), username, and password when prompted. Credentials are saved in ESP32 NVS flash, never in source code.
+5. Before returning the kit, press **Button 2** and run `FORGET` to wipe NVS credentials.
 
-## Calibration required before grading
+## Soil Calibration
 
-The firmware publishes `moisture_raw` immediately, so it can pass the real-sensor vertical slice before percentage calibration. Percentage and DRY/NORMAL/WET decisions remain disabled until valid endpoints are saved.
+Default endpoints (`raw_dry = 3450`, `raw_wet = 1700`) are loaded until recalibrated in your pot:
 
-1. Install the chosen sensor at its final depth and location.
-2. Record at least 30 readings in representative dry soil and compute the median.
-3. Type `SETDRY <median>` in Serial Monitor.
-4. Water normally, let excess water drain, and wait for moisture to distribute.
-5. Record at least 30 readings and compute the median.
-6. Type `SETWET <median>`.
-7. Type `STATUS` and verify the endpoints.
+1. Place the probe at final depth in dry soil, run `RAW` several times (or `VERBOSE`), and take the median.
+2. Press **Button 2** (GPIO 33) on the board to unlock admin commands for 60 seconds.
+3. Run `SETDRY <median>`.
+4. Water the pot, let excess water drain, record the watered median, press **Button 2**, and run `SETWET <median>`.
 
-The mapping supports either sensor direction. Do not copy another sensor's endpoint values.
+## Serial Console Commands
 
-## Commands
+* **Always available:** `HELP`, `STATUS`, `RAW`, `PUB`, `PUBKEY`, `QUEUE`, `ACK`, `VERBOSE`, `LOCK`
+* **Physical Button 2 required:** `SETDRY <0-4095>`, `SETWET <0-4095>`, `CA GOOD`, `CA WRONG`, `PROVISION`, `FORGET`
 
-- `HELP`
-- `STATUS`
-- `RAW`
-- `PUB`
-- `SETDRY <0-4095>`
-- `SETWET <0-4095>`
-- `ACK`
-- `PROVISION`
-- `FORGET`
+## MQTT Topics
 
-## MQTT
+* `iot/T24/plant/telemetry` - JSON telemetry every 60 s (QoS 0, signed bytes)
+* `iot/T24/plant/telemetry/sig` - ATECC608A ES256 signature (`{"boot_count":..,"seq":..,"alg":"ES256","sig":"<128 hex>"}`)
+* `iot/T24/plant/pubkey` - Retained P-256 public key (`128 hex = X||Y`)
+* `iot/T24/plant/status` - Retained JSON `online` / `offline` (QoS 1 Last Will)
+* `iot/T24/plant/alert` - Soil state transition alerts
 
-- `iot/T24/plant/telemetry`
-- `iot/T24/plant/status`
-- `iot/T24/plant/alert`
-
-Use EMQX TLS port 8883. Lab 5's `setInsecure()` pattern encrypts transport but does not authenticate the broker. Replace it with CA verification before claiming production-grade server authentication.
-
-## Node-RED
+## Node-RED Dashboard 2.0 Setup
 
 1. Install Node-RED and `@flowfuse/node-red-dashboard`.
 2. Import `nodered/flows.json`.
-3. Edit the MQTT broker node:
-   - Server: your EMQX hostname only
-   - Port: 8883
-   - TLS: enabled
-   - Username/password: enter in Node-RED, never in `flows.json`
-4. Deploy and open `http://localhost:1880/dashboard/plant-t24`.
-5. Set the CSV path in the file node if Windows does not allow `plant_t24_reliability.csv` in the Node-RED working directory.
+3. Double-click the **EMQX Serverless - CONFIGURE ME** MQTT broker node:
+   * **Server:** `ufb82712.ala.us-east-1.emqxsl.com`
+   * **Port:** `8883` with **TLS** checked (`verifyservercert: true`)
+   * **Security tab:** enter your Node-RED MQTT username and password (never commit `flows_cred.json`).
+4. Click **Deploy** and open `http://localhost:1880/dashboard/plant-t24`.
 
-## Vertical slice
+## Security Verification & Pre-Push Checks
 
-Demonstrate a real `moisture_raw` value moving through:
+* **TLS rejection test:** Press **Button 2**, run `CA WRONG` (switches to ISRG Root X1 -> observe X.509 verification failure), then `CA GOOD` (restores DigiCert Global Root G2 and reconnects).
+* **Signature verification:** Verified live in Node-RED and offline via `python tools/verify_signature.py --log <serial_log.txt>`.
+* **Secret scan before Git push:** `bash tools/check_secrets.sh`.
 
-`Sensor -> GPIO36 -> ESP32 -> Wi-Fi -> MQTT -> EMQX -> Node-RED dashboard`
+## 72-Hour Reliability Analysis
 
-## 72-hour test
+After leaving the ESP32 and Node-RED running unattended for 72 hours (with computer sleep disabled):
 
-- Publish period: 60 seconds
-- Expected messages: 72 x 60 = 4,320
-- Keep ESP32, router/hotspot, Node-RED computer and broker available.
-- Disable laptop sleep and hibernation.
-- Preserve every outage and gap.
-- Record start/end time and a real current measurement.
-- Do not change code, wiring, thresholds or calibration during the run.
-
-## Validation still required
-
-- Local PlatformIO build and upload
-- Connector/pin verification
-- Test all five sensor modules and select the most stable unit
-- Dry and wet calibration in the final pot/soil
-- LEDs, buzzer and Button 1
-- Wi-Fi/MQTT reconnect
-- Last Will offline transition
-- Node-RED dashboard and CSV logging
-- Measured current
-- 72-hour unattended run
-
-
-### BH1750FVI ambient-light sensor
-
-The BH1750 shares the existing I2C bus with the BMP280. The firmware probes both legal addresses and uses the one that acknowledges.
-
-| BH1750 breakout | ESP32 |
-|---|---|
-| VCC | 3V3 |
-| GND | GND |
-| SDA | GPIO21 |
-| SCL | GPIO22 |
-| ADDR | GND for `0x23` (recommended), or 3V3 for `0x5C` |
-
-The firmware sends `0x10` for continuous high-resolution mode, waits for the first conversion, reads high byte then low byte, and converts the count with `lux = raw / 1.2`. MQTT, the dashboard, and CSV logging include `light_raw`, `light_lux`, and `light_sensor_ok`.
+```bash
+python tools/analyze_72h.py plant_t24_reliability.csv --period 60 --measured-ma <USB_METER_MA>
+```
