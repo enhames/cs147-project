@@ -304,6 +304,88 @@ void initSecureElement() {
   Serial.println("ATECC608A unavailable; continuing without signing (press EN to retry).");
 }
 
+/* Why the last signing attempt failed, printed to Serial so a SIG FAILED can be diagnosed.
+   Chip status codes from the datasheet: 0x0F = execution error, 0x11 = chip had gone back to
+   sleep, 0xEE = watchdog about to expire, 0xFF = the chip saw a corrupted command. */
+const char* eccFailStep = "";
+char eccFailReason[40] = "";
+
+/* Reads one reply from the ATECC608A: [count, data..., crc0, crc1]. The caller must wait for the
+   command to finish first; reading while the chip is busy stalls the ESP32 I2C driver for about
+   a second (Error 263). A short reply is the chip reporting an error status instead of data. */
+bool readEccReply(uint8_t* buf, uint8_t length) {
+  if (Wire.requestFrom(IoTPins::ATECC608A_ADDR, length) != length) {
+    snprintf(eccFailReason, sizeof eccFailReason, "no I2C reply");
+    return false;
+  }
+  for (uint8_t i = 0; i < length; i++) buf[i] = Wire.read();
+
+  const uint8_t count = buf[0];  // First byte = total reply length including itself and the CRC
+  if (count < 4 || count > length) {
+    snprintf(eccFailReason, sizeof eccFailReason, "bad length byte 0x%02X", count);
+    return false;
+  }
+  atecc.atca_calculate_crc(count - 2, buf);
+  if (buf[count - 2] != atecc.crc[0] || buf[count - 1] != atecc.crc[1]) {
+    snprintf(eccFailReason, sizeof eccFailReason, "reply CRC mismatch");
+    return false;
+  }
+  if (count != length) {
+    snprintf(eccFailReason, sizeof eccFailReason, "chip status 0x%02X", buf[1]);
+    return false;
+  }
+  return true;
+}
+
+/* One Nonce + Sign round trip. Same steps as the library's createSignature(), but with longer
+   waits (the library's 7 ms / 70 ms were tuned for the older ATECC508A) and a record of which
+   step failed and why, instead of the library's silent false. */
+bool eccSignOnce(uint8_t* digest, uint8_t* sigOut) {
+  uint8_t reply[1 + 64 + 2];  // count + signature (r||s) + CRC
+
+  // Nonce in pass-through mode copies the digest into the chip's TempKey register.
+  eccFailStep = "Nonce";
+  if (!atecc.sendCommand(COMMAND_OPCODE_NONCE, NONCE_MODE_PASSTHROUGH, 0x0000, digest, 32)) {
+    snprintf(eccFailReason, sizeof eccFailReason, "command not acknowledged");
+    return false;
+  }
+  delay(PlantConfig::ECC_NONCE_WAIT_MS);
+  bool ok = readEccReply(reply, 4);
+  if (ok && reply[1] != 0x00) {  // 0x00 = TempKey loaded
+    snprintf(eccFailReason, sizeof eccFailReason, "chip status 0x%02X", reply[1]);
+    ok = false;
+  }
+  atecc.idleMode();  // Idle keeps TempKey; full sleep would erase it
+  if (!ok) return false;
+
+  // Sign the TempKey contents with the private key in slot 0 (the key never leaves the chip).
+  eccFailStep = "Sign";
+  if (!atecc.sendCommand(COMMAND_OPCODE_SIGN, SIGN_MODE_TEMPKEY, 0x0000)) {
+    snprintf(eccFailReason, sizeof eccFailReason, "command not acknowledged");
+    return false;
+  }
+  delay(PlantConfig::ECC_SIGN_WAIT_MS);
+  ok = readEccReply(reply, sizeof reply);
+  atecc.idleMode();
+  if (!ok) return false;
+
+  memcpy(sigOut, reply + 1, 64);
+  return true;
+}
+
+/* Signs a 32-byte digest with the private key in slot 0. If an attempt fails, the reason is
+   printed and the chip is put fully to sleep, which clears its internal state, before one retry
+   starts again from a fresh wake-up. */
+bool eccSignDigest(uint8_t* digest, uint8_t* sigOut) {
+  for (uint8_t attempt = 1; attempt <= 2; attempt++) {
+    if (eccSignOnce(digest, sigOut)) return true;
+    Serial.printf("ATECC608A %s failed (attempt %u): %s\n", eccFailStep, attempt, eccFailReason);
+    atecc.sleep();
+    delay(PlantConfig::ECC_SIGN_RETRY_DELAY_MS);
+  }
+  return false;
+}
+
 // Hash exact JSON payload bytes with SHA-256 and sign the digest in ATECC608A slot 0.
 bool signPayload(const char* payload, char* sigHex) {
   uint8_t digest[32] = {0};
@@ -316,8 +398,9 @@ bool signPayload(const char* payload, char* sigHex) {
     return false;
   }
 
-  if (!atecc.createSignature(digest, 0)) return false;  // Produces 64-byte raw r||s signature
-  iotToHex(atecc.signature, 64, sigHex);
+  uint8_t signature[64];
+  if (!eccSignDigest(digest, signature)) return false;
+  iotToHex(signature, sizeof signature, sigHex);  // 64-byte raw r||s signature as hex
   return true;
 }
 

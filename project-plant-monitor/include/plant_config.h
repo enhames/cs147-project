@@ -42,6 +42,13 @@ namespace PlantConfig {
   constexpr uint8_t ATECC_INIT_ATTEMPTS = 3;
   constexpr uint32_t ATECC_RETRY_DELAY_MS = 2000;
 
+  /* Fixed waits before reading each ATECC608A result. Reading while the chip is still busy
+     stalls the I2C bus, so these sit above the chip's worst-case times (Microchip lists about
+     17 ms for Nonce and 115 ms for Sign). */
+  constexpr uint32_t ECC_NONCE_WAIT_MS = 20;
+  constexpr uint32_t ECC_SIGN_WAIT_MS = 120;
+  constexpr uint32_t ECC_SIGN_RETRY_DELAY_MS = 50;  // Pause after putting the chip to sleep before retrying
+
   /* Soil moisture filtering and calibration defaults (Team 24 pot calibration, 2026-11-27).
      Only used when NVS has no saved values; SETDRY and SETWET store new endpoints in NVS. */
   constexpr uint8_t ADC_SAMPLES = 15;             // Odd count for clean median selection
