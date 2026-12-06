@@ -3,8 +3,8 @@
 #include <Wire.h>
 #include "iot_pins.h"
 
-// Register-level I2C driver for the ROHM BH1750FVI ambient light sensor.
-// Shares GPIO 21 (SDA) and GPIO 22 (SCL) with the BMP280 and ATECC608A.
+/* Register-level I2C driver for the ROHM BH1750FVI ambient light sensor.
+   Shares GPIO 21 (SDA) and GPIO 22 (SCL) with the BMP280 and ATECC608A. */
 
 struct LightReading {
   uint16_t raw = 0;     // Raw 16-bit big-endian count from BH1750

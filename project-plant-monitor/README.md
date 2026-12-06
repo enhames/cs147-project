@@ -33,7 +33,7 @@ Disconnect USB power before changing any wire. Power all 3.3 V peripherals from 
 
 ## Build, Flash & Provision
 
-1. Unzip this archive and open the `team24-plant-monitor` folder in VS Code with **PlatformIO** (`PlatformIO -> Open Project`).
+1. Open this project folder (the one containing `platformio.ini`) in VS Code with **PlatformIO** (`PlatformIO -> Open Project`).
 2. Build and upload to the `esp32dev` target (`platform = espressif32@6.9.0`).
 3. Open Serial Monitor at **115200 baud** (`monitor_eol = LF`).
 4. On first boot, enter your Wi-Fi SSID/password and EMQX Serverless hostname (`ufb82712.ala.us-east-1.emqxsl.com`), username, and password when prompted. Credentials are saved in ESP32 NVS flash, never in source code.
@@ -41,7 +41,7 @@ Disconnect USB power before changing any wire. Power all 3.3 V peripherals from 
 
 ## Soil Calibration
 
-Default endpoints (`raw_dry = 3450`, `raw_wet = 1700`) are loaded until recalibrated in your pot:
+Default endpoints (`raw_dry = 3470`, `raw_wet = 3180`, from our 2026-11-27 pot calibration) are used only when NVS has no saved values. To recalibrate in your pot:
 
 1. Place the probe at final depth in dry soil, run `RAW` several times (or `VERBOSE`), and take the median.
 2. Press **Button 2** (GPIO 33) on the board to unlock admin commands for 60 seconds.
@@ -63,13 +63,21 @@ Default endpoints (`raw_dry = 3450`, `raw_wet = 1700`) are loaded until recalibr
 
 ## Node-RED Dashboard 2.0 Setup
 
-1. Install Node-RED and `@flowfuse/node-red-dashboard`.
-2. Import `nodered/flows.json`.
-3. Double-click the **EMQX Serverless - CONFIGURE ME** MQTT broker node:
-   * **Server:** `ufb82712.ala.us-east-1.emqxsl.com`
+1. Install Node-RED and `@flowfuse/node-red-dashboard` (Manage palette -> Install).
+2. In `~/.node-red/settings.js`, set `functionExternalModules: true` (needed for the live ES256 signature check), then restart Node-RED.
+3. If an older copy of this flow is already deployed, delete the **T24 Plant Monitor** tab first (or choose **Replace** when importing), then import `nodered/flows.json`.
+4. Double-click the **EMQX Serverless (T24)** MQTT broker node:
+   * **Server:** `ufb82712.ala.us-east-1.emqxsl.com` (already filled in)
    * **Port:** `8883` with **TLS** checked (`verifyservercert: true`)
-   * **Security tab:** enter your Node-RED MQTT username and password (never commit `flows_cred.json`).
-4. Click **Deploy** and open `http://localhost:1880/dashboard/plant-t24`.
+   * **Security tab:** enter your MQTT username and password (stored in `flows_cred.json`, never in `flows.json`; never commit `flows_cred.json`).
+5. Click **Deploy** and open `http://localhost:1880/dashboard/plant-t24`.
+
+### Dashboard charts
+
+* Charts plot from the first telemetry message (one point per minute) and keep up to 72 hours of history, so they work for a short demo and for the full reliability run.
+* Fixed y-axis ranges: moisture 0-100 %, light from 0 lx (auto max), raw ADC 0-4095 (12-bit full scale). A steady reading is drawn as a visible line instead of on the plot edge.
+* Readings replayed from the offline queue (`"buffered": true`) are plotted at their estimated sample time (boot start + `uptime_s`), so an outage does not show up as a burst of points.
+* Chart history lives in Node-RED's memory: it survives closing the browser but clears when Node-RED restarts. The CSV log is the permanent record.
 
 ## Security Verification & Pre-Push Checks
 

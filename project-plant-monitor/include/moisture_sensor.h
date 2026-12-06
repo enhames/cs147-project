@@ -3,8 +3,8 @@
 #include "iot_pins.h"
 #include "plant_config.h"
 
-// Capacitive Soil Moisture Sensor v1.2 driver with 15-sample median filtering.
-// Connected to GPIO 36 (VP / ADC1_CH0) so analog reads remain valid while Wi-Fi is active.
+/* Capacitive Soil Moisture Sensor v1.2 driver with 15-sample median filtering.
+   Connected to GPIO 36 (VP / ADC1_CH0) so analog reads remain valid while Wi-Fi is active. */
 
 enum class SoilStatus : uint8_t {
   UNCALIBRATED = 0,

@@ -1,8 +1,8 @@
 #pragma once
 #include <Arduino.h>
 
-// Blocking Serial helpers for one-time NVS credential provisioning (from Lab 5/6).
-// Only call these during setup() or when the user explicitly triggers PROVISION.
+/* Blocking Serial helpers for one-time NVS credential provisioning (from Lab 5/6).
+   Only call these during setup() or when the user explicitly triggers PROVISION. */
 
 inline String iotReadLine(uint32_t timeoutMs = 0, size_t maxLen = 96) {
   String line;
@@ -40,8 +40,8 @@ inline void iotPrintMasked(const char* secret) {
   }
 }
 
-// Strip URI scheme, port, and path if pasted from the EMQX console:
-// "mqtts://abc.emqxsl.com:8883" -> "abc.emqxsl.com"
+/* Strip URI scheme, port, and path if pasted from the EMQX console:
+   "mqtts://abc.emqxsl.com:8883" -> "abc.emqxsl.com" */
 inline String iotCleanHost(String h) {
   h.trim();
   if (h.startsWith("mqtts://")) h = h.substring(8);

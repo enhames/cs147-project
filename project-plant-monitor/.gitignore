@@ -8,5 +8,8 @@ credentials.json
 secrets*.txt
 secrets.h
 *.local
+
 plant_t24_reliability.csv
 plant_t24_reliability_calibration.csv
+plant_t24_reliability_complete.csv
+plant_t24_reliability_demo.csv

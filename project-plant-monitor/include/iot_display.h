@@ -5,8 +5,8 @@
 #include <Adafruit_SSD1306.h>
 #include "iot_pins.h"
 
-// SPI SSD1306 128x64 OLED wrapper. Uses const char* overloads to avoid heap
-// allocation and String fragmentation during the 72-hour unattended test.
+/* SPI SSD1306 128x64 OLED wrapper. Uses const char* overloads to avoid heap
+   allocation and String fragmentation during the 72-hour unattended test. */
 
 constexpr int IOT_SCREEN_WIDTH = 128;
 constexpr int IOT_SCREEN_HEIGHT = 64;

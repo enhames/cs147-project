@@ -20,4 +20,5 @@
 ## Reliability & 72-Hour Run
 - [ ] Disable Wi-Fi briefly -> confirm OLED shows `Queued:` incrementing and readings sync with `"buffered":true` when Wi-Fi returns.
 - [ ] Unplug ESP32 -> confirm Node-RED shows `OFFLINE` via MQTT Last Will within ~25 seconds.
+- [ ] Open the dashboard -> confirm the Moisture, Light, and Raw ADC charts show points within 1-2 minutes of the first telemetry message.
 - [ ] Measure real current draw using the lab USB power meter and run `python tools/analyze_72h.py plant_t24_reliability.csv --period 60 --measured-ma <mA>`.

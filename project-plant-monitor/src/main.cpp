@@ -21,30 +21,30 @@
 #include "bh1750_sensor.h"
 #include "offline_queue.h"
 
-// Team 24 Connected Plant Moisture Monitor (CS 147 Fall 2026)
-//
-// Sensors:
-//   - Capacitive Soil Moisture Sensor v1.2 on GPIO 36 (VP, ADC1_CH0), 15-sample median
-//   - BMP280 temperature on I2C (0x76)
-//   - BH1750FVI ambient light on I2C (0x23 or 0x5C, auto-detected)
-//
-// Local Actuators & Inputs:
-//   - SPI SSD1306 OLED, 3 status LEDs (Red/Yellow/Green), passive buzzer
-//   - Button 1 (GPIO 32): silence dry-soil buzzer alert
-//   - Button 2 (GPIO 33): unlock privileged Serial commands for 60 seconds
-//
-// Security (Lab 6 hardened):
-//   - Verified TLS via net.setCACert(EMQX_ROOT_CA_PEM) on port 8883 (no setInsecure)
-//   - Credentials stored in ESP32 NVS flash, never in source code
-//   - ATECC608A slot-0 ES256 hardware signatures on telemetry (read-only; never locks chip)
-//   - Physical button gate on SETDRY, SETWET, CA GOOD/WRONG, PROVISION, and FORGET
-//
-// Topics:
-//   iot/T24/plant/telemetry      JSON telemetry (exact bytes signed by ATECC608A)
-//   iot/T24/plant/telemetry/sig  {"boot_count":..,"seq":..,"alg":"ES256","sig":"<128 hex>"}
-//   iot/T24/plant/pubkey         <128 hex = X||Y> (retained)
-//   iot/T24/plant/status         {"state":"online"|"offline",...} (retained, Last Will)
-//   iot/T24/plant/alert          JSON status-transition alerts
+/* Team 24 Connected Plant Moisture Monitor (CS 147 Fall 2026)
+
+   Sensors:
+     - Capacitive Soil Moisture Sensor v1.2 on GPIO 36 (VP, ADC1_CH0), 15-sample median
+     - BMP280 temperature on I2C (0x76)
+     - BH1750FVI ambient light on I2C (0x23 or 0x5C, auto-detected)
+
+   Local Actuators & Inputs:
+     - SPI SSD1306 OLED, 3 status LEDs (Red/Yellow/Green), passive buzzer
+     - Button 1 (GPIO 32): silence dry-soil buzzer alert
+     - Button 2 (GPIO 33): unlock privileged Serial commands for 60 seconds
+
+   Security (Lab 6 hardened):
+     - Verified TLS via net.setCACert(EMQX_ROOT_CA_PEM) on port 8883 (no setInsecure)
+     - Credentials stored in ESP32 NVS flash, never in source code
+     - ATECC608A slot-0 ES256 hardware signatures on telemetry (read-only; never locks chip)
+     - Physical button gate on SETDRY, SETWET, CA GOOD/WRONG, PROVISION, and FORGET
+
+   Topics:
+     iot/T24/plant/telemetry      JSON telemetry (exact bytes signed by ATECC608A)
+     iot/T24/plant/telemetry/sig  {"boot_count":..,"seq":..,"alg":"ES256","sig":"<128 hex>"}
+     iot/T24/plant/pubkey         <128 hex = X||Y> (retained)
+     iot/T24/plant/status         {"state":"online"|"offline",...} (retained, Last Will)
+     iot/T24/plant/alert          JSON status-transition alerts */
 
 // Fixed-size credential storage avoids dangling c_str() pointers inside PubSubClient.
 struct Credentials {
@@ -56,13 +56,13 @@ struct Credentials {
 };
 
 // Core networking, storage, and sensor objects
-Preferences prefs;
+Preferences prefs;          // ESP32 NVS: small key-value store in flash that survives reboots
 Credentials creds;
-WiFiClientSecure net;
-PubSubClient mqtt(net);
-Adafruit_BMP280 bmp(&Wire);
-ATECCX08A atecc;
-OfflineQueue offlineQueue;
+WiFiClientSecure net;       // TCP socket wrapped in TLS (mbedTLS) so MQTT traffic is encrypted
+PubSubClient mqtt(net);     // MQTT client; sends its packets through the TLS socket above
+Adafruit_BMP280 bmp(&Wire); // BMP280 temperature sensor on the shared I2C bus
+ATECCX08A atecc;            // ATECC608A secure element (holds the private signing key)
+OfflineQueue offlineQueue;  // RAM ring buffer for readings taken while offline
 
 // MQTT topics and client identity (built once at boot)
 constexpr char TOPIC_TELEMETRY[] = "iot/T24/plant/telemetry";
@@ -132,9 +132,7 @@ void IRAM_ATTR onButton2Press() {
   btn2Pressed = true;
 }
 
-// ============================================================================
 // Helpers: Reset Reason, Admin Gate, and NVS Persistence
-// ============================================================================
 
 const char* resetReasonName(esp_reset_reason_t reason) {
   switch (reason) {
@@ -241,20 +239,22 @@ void saveCalibration() {
   prefs.end();
 }
 
-// ============================================================================
 // ATECC608A Hardware Signing (Read-Only, Never Locks or Configures Chip)
-// ============================================================================
 
-void initSecureElement() {
+// Result of one ATECC608A startup attempt.
+enum class EccInit { Ok, CommError, NotProvisioned };
+
+EccInit tryInitSecureElement() {
+  // begin() sends the I2C wake-up pulse and checks for the chip's 0x11 "awake" reply.
   if (!atecc.begin(IoTPins::ATECC608A_ADDR, Wire, Serial)) {
-    Serial.println("ATECC608A not found at 0x60; continuing without signing.");
-    return;
+    Serial.println("ATECC608A not found at 0x60.");
+    return EccInit::CommError;
   }
 
   // Read-only inspection of config zone. Never call lock() or writeConfigSparkFun().
   if (!atecc.readConfigZone(false)) {
-    Serial.println("ATECC608A config read failed; continuing without signing.");
-    return;
+    Serial.println("ATECC608A config read failed.");
+    return EccInit::CommError;
   }
 
   char serialHex[SERIAL_NUMBER_SIZE * 2 + 1];
@@ -267,13 +267,13 @@ void initSecureElement() {
 
   if (!atecc.configLockStatus || !atecc.dataOTPLockStatus) {
     Serial.println("ATECC608A NOT PROVISIONED - ask a TA (do not lock it yourself).");
-    return;
+    return EccInit::NotProvisioned;
   }
 
   // Derive the P-256 public key from slot 0; the private key never leaves the chip.
   if (!atecc.generatePublicKey(0, false)) {
-    Serial.println("ATECC608A public-key read failed; continuing without signing.");
-    return;
+    Serial.println("ATECC608A public-key read failed.");
+    return EccInit::CommError;
   }
 
   memcpy(devicePubKey, atecc.publicKey64Bytes, sizeof devicePubKey);
@@ -281,7 +281,27 @@ void initSecureElement() {
   iotToHex(devicePubKey, sizeof devicePubKey, pubKeyHex);
   Serial.println("Device public key (P-256, X|Y, slot 0):");
   Serial.println(pubKeyHex);
-  eccSigning = true;
+  return EccInit::Ok;
+}
+
+/* Runs at boot before the task watchdog starts. A communication failure is retried after
+   a short wait; an unprovisioned chip is not, since retrying cannot fix it. */
+void initSecureElement() {
+  for (uint8_t attempt = 1; attempt <= PlantConfig::ATECC_INIT_ATTEMPTS; attempt++) {
+    const EccInit result = tryInitSecureElement();
+    if (result == EccInit::Ok) {
+      eccSigning = true;
+      return;
+    }
+    if (result == EccInit::NotProvisioned) break;
+    if (attempt < PlantConfig::ATECC_INIT_ATTEMPTS) {
+      Serial.printf("ATECC608A retry %u of %u...\n",
+                    static_cast<unsigned>(attempt + 1),
+                    static_cast<unsigned>(PlantConfig::ATECC_INIT_ATTEMPTS));
+      delay(PlantConfig::ATECC_RETRY_DELAY_MS);
+    }
+  }
+  Serial.println("ATECC608A unavailable; continuing without signing (press EN to retry).");
 }
 
 // Hash exact JSON payload bytes with SHA-256 and sign the digest in ATECC608A slot 0.
@@ -301,9 +321,7 @@ bool signPayload(const char* payload, char* sigHex) {
   return true;
 }
 
-// ============================================================================
 // Wi-Fi & Verified TLS MQTT
-// ============================================================================
 
 const char* mqttStateText(int state) {
   switch (state) {
@@ -331,10 +349,16 @@ void configureMqtt() {
     net.setCACert(EMQX_ROOT_CA_PEM);
   }
 
+  /* Keep every blocking network step well under the 30 s task watchdog. The Arduino core
+     defaults are 30 s for TCP connect/write and 120 s for the TLS handshake, so a slow or
+     unreachable broker could otherwise stall loop() long enough to trigger a watchdog reboot. */
+  net.setTimeout(PlantConfig::TLS_SOCKET_TIMEOUT_S);           // TCP connect / read / write limit (seconds)
+  net.setHandshakeTimeout(PlantConfig::TLS_HANDSHAKE_TIMEOUT_S); // TLS handshake limit (seconds)
+
   mqtt.setServer(creds.mqttHost, PlantConfig::MQTT_PORT);
-  mqtt.setKeepAlive(PlantConfig::MQTT_KEEPALIVE_S);
-  mqtt.setSocketTimeout(PlantConfig::MQTT_SOCKET_TIMEOUT_S);
-  mqtt.setBufferSize(PlantConfig::MQTT_BUFFER_SIZE);
+  mqtt.setKeepAlive(PlantConfig::MQTT_KEEPALIVE_S);          // PINGREQ interval; broker drops us after ~1.5x this
+  mqtt.setSocketTimeout(PlantConfig::MQTT_SOCKET_TIMEOUT_S); // Max wait for the broker's CONNACK
+  mqtt.setBufferSize(PlantConfig::MQTT_BUFFER_SIZE);         // Default 256 B is too small for our JSON
 }
 
 void maintainWiFi() {
@@ -354,12 +378,13 @@ void maintainWiFi() {
     wifiStarted = true;
     lastWifiTryMs = millis();
     Serial.printf("Wi-Fi: connecting to %s...\n", creds.wifiSsid);
-    WiFi.begin(creds.wifiSsid, creds.wifiPass);
+    WiFi.begin(creds.wifiSsid, creds.wifiPass);  // Non-blocking: connection finishes in the background
   }
 }
 
 bool connectMqtt() {
-  // Retained Last Will tells subscribers the device disappeared unexpectedly.
+  /* Last Will and Testament (LWT): registered with the broker during CONNECT. If the broker
+     stops hearing from us (no keepalive), it publishes this "offline" message on our behalf. */
   char lwtPayload[96];
   snprintf(lwtPayload, sizeof lwtPayload,
            "{\"state\":\"offline\",\"device_id\":\"%s\"}",
@@ -375,7 +400,10 @@ bool connectMqtt() {
   if (!ok) {
     char tlsErr[128] = "";
     int code = net.lastError(tlsErr, sizeof tlsErr);  // Reveals X.509 failures during CA WRONG test
-    if (code != 0) {
+    /* Real mbedTLS errors are negative (e.g. -9984 = certificate verify failed).
+       After a successful handshake lastError() returns the socket number instead
+       (48 is the first lwIP socket on the ESP32), which is not an error. */
+    if (code < 0) {
       Serial.printf("TLS error %d: %s\n", code, tlsErr);
     }
     return false;
@@ -387,7 +415,7 @@ bool connectMqtt() {
            "{\"state\":\"online\",\"device_id\":\"%s\",\"boot_count\":%lu}",
            PlantConfig::DEVICE_ID,
            static_cast<unsigned long>(bootCount));
-  mqtt.publish(TOPIC_STATUS, onlinePayload, true);
+  mqtt.publish(TOPIC_STATUS, onlinePayload, true);  // true = retained: broker stores it for late subscribers
 
   // Publish retained P-256 public key so Node-RED and verify_signature.py can verify readings.
   if (eccSigning) {
@@ -426,9 +454,7 @@ void goOfflineCleanly() {
   mqtt.disconnect();
 }
 
-// ============================================================================
 // Sensors, Local Indicators, Alerts, and Telemetry
-// ============================================================================
 
 void setIndicators(SoilStatus status) {
   digitalWrite(IoTPins::LED_1, status == SoilStatus::DRY ? HIGH : LOW);
@@ -591,6 +617,8 @@ bool publishTelemetryRecord(const TelemetryRecord& rec, bool buffered) {
            rawWet,
            buffered ? "true" : "false");
 
+  /* PubSubClient publishes at QoS 0 (fire-and-forget); false = not retained.
+     Lost messages show up as seq gaps in Node-RED, and outages are covered by the offline queue. */
   bool ok = mqtt.publish(TOPIC_TELEMETRY, payload, false);
   if (!ok) return false;
 
@@ -661,12 +689,20 @@ void updateDisplay() {
     snprintf(line2, sizeof line2, "Moist:%4.1f%% (%d)", moisture.percent, moisture.raw);
   }
 
-  if (light.valid && bmpOk) {
-    snprintf(line3, sizeof line3, "Lx:%4.0f  T:%4.1fC", light.lux, bmp.readTemperature());
+  // Read the BMP280 once per refresh and apply the same sanity range as the telemetry path.
+  float tempC = NAN;
+  if (bmpOk) {
+    float t = bmp.readTemperature();
+    if (!isnan(t) && t > -40.0f && t < 85.0f) tempC = t;
+  }
+  const bool tempValid = !isnan(tempC);
+
+  if (light.valid && tempValid) {
+    snprintf(line3, sizeof line3, "Lx:%4.0f  T:%4.1fC", light.lux, tempC);
   } else if (light.valid) {
     snprintf(line3, sizeof line3, "Lx:%4.0f  T:--", light.lux);
-  } else if (bmpOk) {
-    snprintf(line3, sizeof line3, "Lx:--    T:%4.1fC", bmp.readTemperature());
+  } else if (tempValid) {
+    snprintf(line3, sizeof line3, "Lx:--    T:%4.1fC", tempC);
   } else {
     snprintf(line3, sizeof line3, "Lx:--    T:--");
   }
@@ -692,9 +728,7 @@ void updateDisplay() {
   iotDisplayLines(line1, line2, line3, line4, line5);
 }
 
-// ============================================================================
 // Physical Buttons and Serial Console
-// ============================================================================
 
 void pollButtons() {
   const uint32_t now = millis();
@@ -928,9 +962,7 @@ void pollConsole() {
   }
 }
 
-// ============================================================================
 // Setup & Main Loop
-// ============================================================================
 
 void setup() {
   iotStartSerial("Team 24 Plant Monitor (Hardened)");
@@ -940,8 +972,8 @@ void setup() {
 
   // Configure ADC1 (GPIO 36 / VP) for full 0..3.3 V measurement range.
   pinMode(IoTPins::SOIL_MOISTURE_ADC, INPUT);
-  analogReadResolution(12);
-  analogSetPinAttenuation(IoTPins::SOIL_MOISTURE_ADC, ADC_11db);
+  analogReadResolution(12);                                      // 12-bit result: 0..4095
+  analogSetPinAttenuation(IoTPins::SOIL_MOISTURE_ADC, ADC_11db); // 11 dB lets the ADC see ~0..3.1 V
 
   // Configure local actuators and interrupt-driven push buttons.
   pinMode(IoTPins::LED_1, OUTPUT);
@@ -952,6 +984,7 @@ void setup() {
 
   pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
   pinMode(IoTPins::BUTTON_2, INPUT_PULLUP);
+  // FALLING = HIGH-to-LOW edge, i.e. the moment the button pulls the pin to GND.
   attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_1), onButton1Press, FALLING);
   attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_2), onButton2Press, FALLING);
 
@@ -998,8 +1031,8 @@ void setup() {
   printHelp();
 
   // Enable hardware task watchdog after blocking setup/provisioning completes.
-  esp_task_wdt_init(PlantConfig::WATCHDOG_TIMEOUT_S, true);
-  esp_task_wdt_add(NULL);
+  esp_task_wdt_init(PlantConfig::WATCHDOG_TIMEOUT_S, true);  // true = reboot (panic) on timeout
+  esp_task_wdt_add(NULL);                                     // NULL = watch the current (loop) task
 }
 
 void loop() {

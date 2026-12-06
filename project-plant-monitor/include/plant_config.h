@@ -17,6 +17,11 @@ namespace PlantConfig {
   constexpr uint16_t MQTT_BUFFER_SIZE = 768;  // Room for telemetry JSON + topic + MQTT header
   constexpr uint16_t MQTT_SOCKET_TIMEOUT_S = 5;
 
+  /* TLS socket limits (seconds). Both must stay well below WATCHDOG_TIMEOUT_S so a slow or
+     unreachable broker can never block loop() long enough to trigger a watchdog reboot. */
+  constexpr uint32_t TLS_SOCKET_TIMEOUT_S = 10;     // TCP connect / read / write
+  constexpr uint32_t TLS_HANDSHAKE_TIMEOUT_S = 10;  // Certificate exchange + key agreement
+
   // Non-blocking loop intervals (milliseconds)
   constexpr uint32_t SOIL_SAMPLE_MS = 5000;       // Soil ADC median read every 5 s
   constexpr uint32_t LIGHT_SAMPLE_MS = 5000;      // BH1750 lux read every 5 s
@@ -32,11 +37,16 @@ namespace PlantConfig {
   constexpr uint32_t BUTTON_DEBOUNCE_MS = 250;    // Ignore mechanical switch bounce
   constexpr uint32_t ADMIN_UNLOCK_MS = 60000;     // Button 2 unlocks admin Serial cmds for 60 s
 
-  // Soil moisture filtering and calibration defaults (from Team 24 Progress Report)
-  // Override these in NVS using SETDRY and SETWET after pot calibration.
+  /* ATECC608A startup retries. If the chip misses a wake-up at boot, its own watchdog puts it
+     back to sleep within ~1.7 s, so waiting 2 s gives the next attempt a clean wake-up. */
+  constexpr uint8_t ATECC_INIT_ATTEMPTS = 3;
+  constexpr uint32_t ATECC_RETRY_DELAY_MS = 2000;
+
+  /* Soil moisture filtering and calibration defaults (Team 24 pot calibration, 2026-11-27).
+     Only used when NVS has no saved values; SETDRY and SETWET store new endpoints in NVS. */
   constexpr uint8_t ADC_SAMPLES = 15;             // Odd count for clean median selection
-  constexpr int DEFAULT_RAW_DRY = 3450;           // Dry reference (air/dry soil)
-  constexpr int DEFAULT_RAW_WET = 1700;           // Wet reference (water/watered soil)
+  constexpr int DEFAULT_RAW_DRY = 3470;           // Dry soil reading (higher ADC = drier)
+  constexpr int DEFAULT_RAW_WET = 3180;           // Watered soil reading after 10 min to settle
   constexpr int MIN_CALIBRATION_SPAN = 100;       // Reject endpoints too close together
 
   // Moisture classification thresholds (%)

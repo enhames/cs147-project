@@ -1,9 +1,9 @@
 #pragma once
 #include <Arduino.h>
 
-// Fall 2026 CS147 kit pin map (ESP32 DevKit V1) plus Team 24 soil and light sensors.
-// Avoid GPIO 6-11 (connected to internal SPI flash) and GPIO 12 (boot strapping pin).
-// GPIO 34, 35, 36 (VP), and 39 (VN) are input-only with no internal pull-up resistors.
+/* Fall 2026 CS147 kit pin map (ESP32 DevKit V1) plus Team 24 soil and light sensors.
+   Avoid GPIO 6-11 (connected to internal SPI flash) and GPIO 12 (boot strapping pin).
+   GPIO 34, 35, 36 (VP), and 39 (VN) are input-only with no internal pull-up resistors. */
 
 namespace IoTPins {
   // Status LEDs (wired through 220-ohm resistors to GND)

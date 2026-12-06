@@ -1,7 +1,7 @@
 #pragma once
 
-// Public Root CA certificates for TLS server verification (from Team 24 Lab 6).
-// Root CA certificates are public trust anchors and safe to commit; private keys are not here.
+/* Public Root CA certificates for TLS server verification (from Team 24 Lab 6).
+   Root CA certificates are public trust anchors and safe to commit; private keys are not here. */
 
 // DigiCert Global Root G2: trust anchor for EMQX Serverless (port 8883).
 static const char EMQX_ROOT_CA_PEM[] =
@@ -28,8 +28,8 @@ static const char EMQX_ROOT_CA_PEM[] =
 "MrY=\n"
 "-----END CERTIFICATE-----\n";
 
-// ISRG Root X1: valid public root unrelated to EMQX Serverless.
-// Used only by the CA WRONG console command to prove TLS rejects untrusted chains.
+/* ISRG Root X1: valid public root unrelated to EMQX Serverless.
+   Used only by the CA WRONG console command to prove TLS rejects untrusted chains. */
 static const char WRONG_CA_PEM[] =
 "-----BEGIN CERTIFICATE-----\n"
 "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"

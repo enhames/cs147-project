@@ -3,9 +3,9 @@
 #include "moisture_sensor.h"
 #include "plant_config.h"
 
-// Fixed-size in-RAM circular buffer for offline telemetry retention.
-// Stores compact binary records (no heap allocation) so readings taken during a
-// Wi-Fi or broker outage can be replayed in order once connectivity returns.
+/* Fixed-size in-RAM circular buffer for offline telemetry retention.
+   Stores compact binary records (no heap allocation) so readings taken during a
+   Wi-Fi or broker outage can be replayed in order once connectivity returns. */
 
 struct TelemetryRecord {
   uint32_t seq = 0;
